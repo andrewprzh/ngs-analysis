@@ -16,14 +16,14 @@ import glob
 import gzip
 import random
 import bisect
-from collections import defaultdict
+from collections import Counter, defaultdict
 from multiprocessing import Pool
 
 import numpy
 import pysam
 from scipy.stats import binom
 
-sys.path.insert(0, "/home/andreyp/ngs-analysis/LR_SC_SNP")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import call_variants as cv
 
 REF_DIR = "/abga/work/andreyp/data/reference/mouse"
@@ -415,8 +415,12 @@ for i, (reads, n_sec, n_supp, capped) in results.items():
     by_status = defaultdict(list)
     for r in reads:
         by_status[r[1]].append(r)
-    alt, refr = by_status[cv.ST_ALT], by_status[cv.ST_REF]
-    s["alt_reads"], s["ref_reads"], s["other_reads"] = len(alt), len(refr), len(by_status[cv.ST_OTHER])
+    is_snv = s["type"] == "SNV"
+    alt_status = cv.ST_BASE + cv.BASES.index(s["alt"]) if is_snv else cv.ST_ALT
+    ref_status = cv.ST_BASE + cv.BASES.index(s["ref"]) if is_snv else cv.ST_REF
+    alt, refr = by_status[alt_status], by_status[ref_status]
+    s["alt_reads"], s["ref_reads"] = len(alt), len(refr)
+    s["other_reads"] = len(reads) - len(alt) - len(refr) - len(by_status[cv.ST_NONE])
     if s["gene_id"] == ".":
         # missed variant: the gene of most alt-template reads
         genes = [r[10] for r in reads if r[4] and r[10] != "."]
@@ -441,7 +445,7 @@ for i, (reads, n_sec, n_supp, capped) in results.items():
                                             r[9], int(r[10] == gene), "%.4f" % r[11], st])) + "\n")
 
     # molecules the caller would count (kept reads grouped by representative, >50% consensus)
-    mol = defaultdict(lambda: [0, 0, 0, None])  # rep -> [covering reads, alt, ref, barcode]
+    mol = defaultdict(Counter)  # rep -> votes by observed base or indel status
     lost = defaultdict(int)
     for r in reads:
         if r[1] == cv.ST_NONE:
@@ -450,18 +454,19 @@ for i, (reads, n_sec, n_supp, capped) in results.items():
         if st != "kept":
             lost[st] += 1
             continue
-        m = mol[rep]
-        m[0] += 1
-        m[1] += r[1] == cv.ST_ALT
-        m[2] += r[1] == cv.ST_REF
-        m[3] = rep_info[rep][2]
-    alt_m = [rep for rep, m in mol.items() if m[1] > 0.5 * m[0]]
-    ref_m = [rep for rep, m in mol.items() if m[2] > 0.5 * m[0]]
-    s["est_alt_umis"], s["est_depth_umis"] = len(alt_m), len(alt_m) + len(ref_m)
-    s["est_alt_barcodes"] = len({mol[rep][3] for rep in alt_m})
+        mol[rep][r[1]] += 1
+    consensus = {}
+    for rep, votes in mol.items():
+        status, support = votes.most_common(1)[0]
+        if support > 0.5 * sum(votes.values()) and status not in (cv.ST_OTHER, cv.ST_DELETION):
+            consensus[rep] = status
+    alt_m = [rep for rep, status in consensus.items() if status == alt_status]
+    s["est_alt_umis"], s["est_depth_umis"] = len(alt_m), len(consensus)
+    s["est_alt_barcodes"] = len({rep_info[rep][2] for rep in alt_m})
     for k in ("no_molecule", "no_read_info", "multi_gene", "no_barcode"):
         s["covering_reads_" + k] = lost[k]
     cls = s.get("error_class")
+    strand = calls[s["site"]]["gene_strand"] if cls is not None else "."
     if cls is None:
         # class of a missed variant: SNV by transcript-strand change of the source gene, indels by length and hp
         genes = [r[10] for r in alt if r[10] != "."]
@@ -478,7 +483,11 @@ for i, (reads, n_sec, n_supp, capped) in results.items():
         s["error_class"] = cls
     d = s["est_depth_umis"]
     a = s["est_alt_umis"]
-    s["est_pvalue"] = float(binom.sf(a - 1, d, cv.class_rate(rates, cls))) if d else float("nan")
+    rate = cv.class_rate(rates, cls)
+    if is_snv:
+        counts = Counter(consensus.values())
+        rate = cv.snv_error_rate(rates, [counts[cv.ST_BASE + i] for i in range(4)], s["ref"], s["alt"], strand)
+    s["est_pvalue"] = float(binom.sf(a - 1, d, rate)) if d else float("nan")
 
     if s["group"] in ("TP", "FN"):
         # alt templates: covered at the site, alt by template consensus, in a kept molecule that is alt
@@ -487,7 +496,7 @@ for i, (reads, n_sec, n_supp, capped) in results.items():
             if r[4] and r[1] != cv.ST_NONE:
                 tpl_reads[r[3]].append(r)
         s["tpl_covered"] = len(tpl_reads)
-        s["tpl_alt"] = sum(sum(r[1] == cv.ST_ALT for r in rr) > 0.5 * len(rr) for rr in tpl_reads.values())
+        s["tpl_alt"] = sum(sum(r[1] == alt_status for r in rr) > 0.5 * len(rr) for rr in tpl_reads.values())
         s["tpl_kept"] = sum(any(kept_state(r[0])[0] == "kept" for r in rr) for rr in tpl_reads.values())
         alt_set = set(alt_m)
         s["tpl_in_alt_mol"] = sum(any(kept_state(r[0])[1] in alt_set for r in rr) for rr in tpl_reads.values())

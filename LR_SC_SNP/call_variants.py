@@ -11,14 +11,15 @@ Input is IsoQuant single-cell / spatial output: read_info (UMI-deduplicated read
 umi_groups (all reads of each deduplication group, --large_output umi_groups) and the alignments IsoQuant was run on.
 Only reads assigned to a single gene are used (--gene_assignment_types).
 
-One molecule (UMI) is one piece of evidence. At each site, among the reads of a molecule that cover the site,
-the molecule is alt if strictly more than --consensus of them carry the alt allele, ref if strictly more than
---consensus of them carry the reference, and is not counted otherwise (no call).
+One molecule (UMI) is one piece of evidence. For SNVs, a consensus A, C, G or T contributes to the common
+callable depth of all alleles at the position. A base must occur in strictly more than --consensus of the
+covering reads. Ties, ambiguous bases and deletions do not contribute to SNV depth.
 A variant is reported if at least --min_alt_umis molecules from at least --min_alt_barcodes barcodes are alt,
-its VAF (alt / (alt + ref) molecules) is at least --min_vaf, and the alt molecules exceed sequencing errors:
-the binomial p-value of alt molecules out of depth molecules at the error rate of the variant class is at most
+its VAF (alt / callable molecules) is at least --min_vaf, and the alt molecules exceed sequencing errors:
+the binomial p-value of alt molecules out of depth molecules at the estimated error rate is at most
 --max_error_pvalue. Error classes are SNVs by transcript-strand change and indels by type, length (1, 2, 3+) and
-homopolymer length (1-5, 6+). Error rates are estimated first, on random loci holding --error_sample_fraction of
+homopolymer length (1-5, 6+). For SNVs, observed non-target bases weight the source-to-alt class rates.
+Error rates are estimated first, on random loci holding --error_sample_fraction of
 molecules: per-read errors at all covered positions, from molecules with a single read, leaving out alleles seen in
 at least 10% (and at least 3) of the reads at a position. A class with fewer than 100 errors uses the rate of its
 closest pooled parent (e.g. DEL:3+:hp6+ -> DEL:3+ -> DEL). Rates can also be given with --error_rates.
@@ -81,8 +82,10 @@ COMPLEMENT = {"A": "T", "C": "G", "G": "C", "T": "A"}
 KEY_SHIFT = 64
 DEL_BASE = 4
 
-# read status at a site
+# Indels use ALT/REF. SNVs retain the actual base, including alleles below the candidate threshold.
 ST_NONE, ST_ALT, ST_REF, ST_OTHER = 0, 1, 2, 3
+ST_DELETION = 4
+ST_BASE = 5  # A, C, G and T are ST_BASE + 0..3
 
 # compress accumulated (candidate, barcode) observations when the buffer grows above this size
 ACCUMULATOR_BUFFER = 20000000
@@ -258,8 +261,8 @@ def make_jobs(chr_files, group_files, gene_spans, chr_order, tmp_dir, threads):
 
 class ReadAlignment:
     """Aligned blocks, intron-free spans and variant events of one alignment."""
-    __slots__ = ("start", "end", "m_starts", "m_ends", "span_starts", "span_ends",
-                 "snv_pos", "snv_base", "indels", "indel_pos")
+    __slots__ = ("start", "end", "m_starts", "m_ends", "q_starts", "query_codes",
+                 "span_starts", "span_ends", "snv_pos", "snv_base", "indels", "indel_pos")
 
 
 class Reference:
@@ -291,23 +294,30 @@ def parse_alignment(aln, ref, max_indel_len):
     r = ReadAlignment()
     ops = aln.cigartuples
     query = aln.query_sequence
-    qcodes = BASE_CODE[numpy.frombuffer(query.encode(), dtype=numpy.uint8)]
+    query_bytes = numpy.frombuffer(query.encode(), dtype=numpy.uint8)
+    qcodes = BASE_CODE[query_bytes]
+    has_reference_matches = "=" in query
     rpos, qpos = aln.reference_start, 0
     span_start = rpos
     m_starts, m_ends, span_starts, span_ends = [], [], [], []
-    snv_pos, snv_base = [], []
+    snv_pos, snv_base, q_starts = [], [], []
     indels, indel_pos = set(), set()
     last = len(ops) - 1
     for i, (op, length) in enumerate(ops):
         if op in ALIGNED_OPS:
             q = qcodes[qpos:qpos + length]
             rc = ref.codes[rpos - ref.start:rpos - ref.start + length]
+            if has_reference_matches:
+                # SAM SEQ can encode a reference-matching base with '='.
+                same = query_bytes[qpos:qpos + length] == ord("=")
+                q[same] = rc[same]
             mism = numpy.flatnonzero((q != rc) & (q < 4) & (rc < 4))
             if len(mism):
                 snv_pos.append(mism + rpos)
                 snv_base.append(q[mism])
             m_starts.append(rpos)
             m_ends.append(rpos + length)
+            q_starts.append(qpos)
             rpos += length
             qpos += length
         elif op == OP_I or op == OP_D:
@@ -336,6 +346,7 @@ def parse_alignment(aln, ref, max_indel_len):
     span_ends.append(rpos)
     r.start, r.end = aln.reference_start, rpos
     r.m_starts, r.m_ends = m_starts, m_ends
+    r.q_starts, r.query_codes = q_starts, qcodes
     r.span_starts, r.span_ends = span_starts, span_ends
     if snv_pos:
         r.snv_pos = numpy.concatenate(snv_pos)
@@ -500,8 +511,8 @@ class Candidates:
         self.pos = numpy.array([position(k) for k in self.keys], dtype=numpy.int64)
         self.is_snv = numpy.array([not isinstance(k, tuple) and k % KEY_SHIFT < DEL_BASE for k in self.keys],
                                   dtype=bool)
-        self.snv_base = numpy.array([k % KEY_SHIFT if s else 255 for k, s in zip(self.keys, self.is_snv)],
-                                    dtype=numpy.int64)
+        self.alt_status = numpy.array([ST_BASE + k % KEY_SHIFT if s else ST_ALT
+                                       for k, s in zip(self.keys, self.is_snv)], dtype=numpy.int8)
         self.indel_idx = numpy.flatnonzero(~self.is_snv)
         # window of reference bases a read has to cover: SNV - the base; indels - the anchor and the next base
         self.cover_start = self.pos.copy()
@@ -541,22 +552,13 @@ def read_statuses(r, cand):
     snv = cand.is_snv[lo:hi]
     if snv.any():
         p = pos[snv]
-        in_m = in_blocks(m_starts, m_ends, p)
-        in_span = in_blocks(s_starts, s_ends, p)
-        if len(r.snv_pos):
-            order = numpy.argsort(r.snv_pos, kind="stable")
-            sp, sb = r.snv_pos[order], r.snv_base[order]
-            j = numpy.minimum(numpy.searchsorted(sp, p), len(sp) - 1)
-            is_mm = sp[j] == p
-            is_alt = is_mm & (sb[j] == cand.snv_base[lo:hi][snv])
-        else:
-            is_mm = numpy.zeros(len(p), dtype=bool)
-            is_alt = is_mm
-        st = numpy.zeros(len(p), dtype=numpy.int8)
-        st[in_span] = ST_OTHER  # inside a deletion
-        st[in_m & ~is_mm] = ST_REF
-        st[in_m & is_mm] = ST_OTHER
-        st[in_m & is_alt] = ST_ALT
+        st = numpy.where(in_blocks(s_starts, s_ends, p), ST_DELETION, ST_NONE).astype(numpy.int8)
+        if len(m_starts):
+            block = numpy.searchsorted(m_starts, p, "right") - 1
+            aligned = (block >= 0) & (p < m_ends[block])
+            b = block[aligned]
+            bases = r.query_codes[numpy.asarray(r.q_starts)[b] + p[aligned] - m_starts[b]]
+            st[aligned] = numpy.where(bases < 4, ST_BASE + bases, ST_OTHER)
         status[snv] = st
 
     indel = ~snv
@@ -589,7 +591,9 @@ class SiteAccumulator:
     def __init__(self, n_candidates, n_barcodes, report=False):
         self.n_barcodes = n_barcodes
         self.alt = numpy.zeros(n_candidates, dtype=numpy.int64)
-        self.ref = numpy.zeros(n_candidates, dtype=numpy.int64)
+        self.depth = numpy.zeros(n_candidates, dtype=numpy.int64)
+        self.base_counts = numpy.zeros((n_candidates, 4), dtype=numpy.int64)
+        self.deletions = numpy.zeros(n_candidates, dtype=numpy.int64)
         self.no_call = numpy.zeros(n_candidates, dtype=numpy.int64)
         self.alt_counter = KeyCounter()
         self.depth_counter = KeyCounter() if report else None
@@ -599,16 +603,17 @@ class SiteAccumulator:
             self.alt_plus = numpy.zeros(n_candidates, dtype=numpy.int64)
             self.alt_minus = numpy.zeros(n_candidates, dtype=numpy.int64)
 
-    def add_molecule(self, barcode, cand_idx, mol_status):
-        """mol_status: ST_ALT / ST_REF / ST_OTHER (no call) per candidate."""
-        alt = mol_status == ST_ALT
-        ref = mol_status == ST_REF
+    def add_molecule(self, barcode, cand_idx, mol_status, alt):
+        bases = mol_status >= ST_BASE
+        callable_idx = bases | (mol_status == ST_ALT) | (mol_status == ST_REF)
+        self.base_counts[cand_idx[bases], mol_status[bases] - ST_BASE] += 1
+        self.deletions[cand_idx[mol_status == ST_DELETION]] += 1
         self.alt[cand_idx[alt]] += 1
-        self.ref[cand_idx[ref]] += 1
-        self.no_call[cand_idx[~(alt | ref)]] += 1
+        self.depth[cand_idx[callable_idx]] += 1
+        self.no_call[cand_idx[~callable_idx]] += 1
         self.alt_counter.add(cand_idx[alt] * self.n_barcodes + barcode)
         if self.depth_counter is not None:
-            self.depth_counter.add(cand_idx[alt | ref] * self.n_barcodes + barcode)
+            self.depth_counter.add(cand_idx[callable_idx] * self.n_barcodes + barcode)
 
 
 def end_distance(r, p):
@@ -626,12 +631,16 @@ def molecule_consensus(read_results, consensus):
     idx = numpy.concatenate([i for i, _ in read_results])
     st = numpy.concatenate([s for _, s in read_results])
     cands, inverse = numpy.unique(idx, return_inverse=True)
-    cover = numpy.bincount(inverse, minlength=len(cands))
-    alt = numpy.bincount(inverse, weights=(st == ST_ALT), minlength=len(cands))
-    ref = numpy.bincount(inverse, weights=(st == ST_REF), minlength=len(cands))
-    mol_status = numpy.full(len(cands), ST_OTHER, dtype=numpy.int8)
-    mol_status[alt > consensus * cover] = ST_ALT
-    mol_status[ref > consensus * cover] = ST_REF
+    n_status = ST_BASE + len(BASES)
+    votes = numpy.bincount(inverse * n_status + st, minlength=len(cands) * n_status).reshape(-1, n_status)
+    cover = votes.sum(axis=1)
+    votes[:, ST_OTHER] = 0  # ambiguous reads count toward the threshold but cannot win
+    mol_status = votes.argmax(axis=1).astype(numpy.int8)
+    support = votes[numpy.arange(len(cands)), mol_status]
+    accepted = support > consensus * cover
+    if consensus < 0.5:
+        accepted &= (votes == support[:, None]).sum(axis=1) == 1
+    mol_status[~accepted] = ST_OTHER
     return cands, mol_status
 
 
@@ -643,8 +652,9 @@ def genotype_candidates(bam, chr_id, start, end, molecules, locus_index, ref, ca
     pending = {}  # multi-read molecule -> [reads seen, list of read results]
 
     def add(m, cand_idx, mol_status):
-        acc.add_molecule(molecules.barcode_idx[m], cand_idx, mol_status)
-        alt_idx = cand_idx[mol_status == ST_ALT]
+        alt = mol_status == cand.alt_status[cand_idx]
+        acc.add_molecule(molecules.barcode_idx[m], cand_idx, mol_status, alt)
+        alt_idx = cand_idx[alt]
         for c in alt_idx:
             alt_genes[c][molecules.genes[m]] += 1
         if report:
@@ -657,13 +667,13 @@ def genotype_candidates(bam, chr_id, start, end, molecules, locus_index, ref, ca
         r = parse_alignment(aln, ref, args.max_indel_len)
         cand_idx, status = read_statuses(r, cand)
         if report and cand_idx is not None:
-            alt_idx = cand_idx[status == ST_ALT]
+            alt_idx = cand_idx[status == cand.alt_status[cand_idx]]
             if len(alt_idx):
                 acc.alt_reads[alt_idx] += 1
                 acc.alt_reads_near_end[alt_idx[end_distance(r, cand.pos[alt_idx]) < args.end_distance]] += 1
         if molecules.group_size[m] == 1:
             if cand_idx is not None and len(cand_idx):
-                # a single read is its own consensus; a read with another allele is a no call
+                # a single read is its own consensus
                 add(m, cand_idx, status)
             continue
         state = pending.setdefault(m, [0, []])
@@ -753,6 +763,25 @@ def class_rate(rates, cls):
     return rates.get(cls, rates["ALL"])
 
 
+def snv_error_rate(rates, base_counts, ref_base, alt_base, strand):
+    """Binomial null rate weighted by the observed non-target consensus bases.
+
+    With no non-target molecules the reference supplies the null, as for a biallelic site.
+    """
+    if strand == "-":
+        ref_base, alt_base = COMPLEMENT[ref_base], COMPLEMENT[alt_base]
+        base_counts = base_counts[::-1]  # A,C,G,T -> T,G,C,A
+    errors = 0.0
+    background = 0
+    for base, count in zip(BASES, base_counts):
+        if base != alt_base and count:
+            errors += int(count) * class_rate(rates, "SNV:%s>%s" % (base, alt_base))
+            background += int(count)
+    if background:
+        return errors / background
+    return class_rate(rates, "SNV:%s>%s" % (ref_base, alt_base))
+
+
 def describe_candidate(key, c, alt_genes, molecules, ref, locus_strand):
     """Allele description, the gene with most alt molecules, its strand, transcript-strand change and error class."""
     pos, ref_bases, alt_bases, vtype, hp = describe_allele(key, ref)
@@ -814,6 +843,11 @@ def count_read_errors(bam, chr_id, start, end, molecules, locus_index, ref, args
         r = parse_alignment(aln, ref, args.max_indel_len)
         numpy.add.at(m_diff[s], numpy.asarray(r.m_starts, dtype=numpy.int64) - ref.start, 1)
         numpy.add.at(m_diff[s], numpy.asarray(r.m_ends, dtype=numpy.int64) - ref.start, -1)
+        if numpy.any(r.query_codes >= 4):
+            for lo, hi, q in zip(r.m_starts, r.m_ends, r.q_starts):
+                p = numpy.flatnonzero(r.query_codes[q:q + hi - lo] >= 4) + lo - ref.start
+                numpy.add.at(m_diff[s], p, -1)
+                numpy.add.at(m_diff[s], p + 1, 1)
         numpy.add.at(span_diff, numpy.asarray(r.span_starts, dtype=numpy.int64) - ref.start, 1)
         numpy.add.at(span_diff, numpy.asarray(r.span_ends, dtype=numpy.int64) - ref.start, -1)
         snv_counter.add(((r.snv_pos.astype(numpy.int64) - ref.start) * 4 + r.snv_base) * 2 + s)
@@ -915,12 +949,15 @@ def select_sites(cand, acc, alt_genes, molecules, ref, locus_strand, args, stats
         a_lo, a_hi = numpy.searchsorted(alt_cand, [c, c + 1])
         if a_hi - a_lo < args.min_alt_barcodes:
             continue
-        depth = alt_umis + int(acc.ref[c])
+        depth = int(acc.depth[c])
         if alt_umis / depth < args.min_vaf:
             continue
         stats["tested"] += 1
         description = describe_candidate(cand.keys[c], c, alt_genes, molecules, ref, locus_strand)
         rate = class_rate(args.rates, description[-1])
+        if cand.is_snv[c]:
+            _, ref_base, alt_base, _, _, _, _, strand, _, _ = description
+            rate = snv_error_rate(args.rates, acc.base_counts[c], ref_base, alt_base, strand)
         pvalue = float(binom.sf(alt_umis - 1, depth, rate))
         if pvalue <= args.max_error_pvalue:
             selected.append((cand.keys[c], description, rate, pvalue))
@@ -968,7 +1005,7 @@ def report_sites(chr_id, sites, acc, molecules, ref, args, sites_out, barcodes_o
     for c, (_, description, rate, pvalue) in enumerate(sites):
         pos, ref_bases, alt_bases, vtype, hp, gene_id, gene_counts, strand, tx_change, cls = description
         alt_umis = int(acc.alt[c])
-        depth = alt_umis + int(acc.ref[c])
+        depth = int(acc.depth[c])
         a_lo, a_hi = numpy.searchsorted(alt_cand, [c, c + 1])
         d_lo, d_hi = numpy.searchsorted(depth_cand, [c, c + 1])
         variant_id = "%s:%d:%s:%s" % (chr_id, pos, ref_bases, alt_bases)
@@ -980,7 +1017,9 @@ def report_sites(chr_id, sites, acc, molecules, ref, args, sites_out, barcodes_o
             chr_id, pos, variant_id, ref_bases, alt_bases, vtype, gene_id, ",".join(sorted(gene_counts)), strand,
             tx_change, editing, hp, alt_umis, depth, int(acc.no_call[c]), "%.4f" % (alt_umis / depth),
             a_hi - a_lo, d_hi - d_lo, cls, "%.3g" % rate, "%.3g" % pvalue, "%.3f" % end_fraction,
-            unreliable] + counts)) + "\n")
+            unreliable] + (acc.base_counts[c].tolist() + [acc.deletions[c], acc.no_call[c] - acc.deletions[c]]
+                           if vtype == "SNV" else ["."] * 6)
+            + counts)) + "\n")
         alt_by_bc = dict(zip((alt_keys[a_lo:a_hi] % n_bc).tolist(), alt_counts[a_lo:a_hi].tolist()))
         for bc, d in zip((depth_keys[d_lo:d_hi] % n_bc).tolist(), depth_counts[d_lo:d_hi].tolist()):
             barcodes_out.write("%s\t%s\t%d\t%d\n" % (variant_id, molecules.barcode_list[bc], alt_by_bc.get(bc, 0), d))
@@ -1038,7 +1077,7 @@ def process_job(job):
 SITES_HEADER = ["#chrom", "pos", "variant_id", "ref", "alt", "type", "gene_id", "alt_genes", "gene_strand",
                 "tx_change", "editing_like", "homopolymer_len", "alt_umis", "depth_umis", "no_call_umis", "vaf",
                 "alt_barcodes", "covered_barcodes", "error_class", "error_rate", "error_pvalue", "alt_end_fraction",
-                "unreliable"]
+                "unreliable", "A_umis", "C_umis", "G_umis", "T_umis", "deletion_umis", "ambiguous_umis"]
 # raw counts after the site columns of the job outputs, for merging records of the same allele
 HIDDEN_COLUMNS = ["alt_reads", "alt_reads_near_end", "alt_plus", "alt_minus"]
 
@@ -1060,6 +1099,14 @@ def merge_site_records(records, barcode_counts, args):
     merged[col["alt_barcodes"]] = sum(1 for a, _ in barcode_counts.values() if a)
     merged[col["covered_barcodes"]] = len(barcode_counts)
     rate = class_rate(args.rates, best[col["error_class"]])
+    if best[col["type"]] == "SNV":
+        base_counts = [total(b + "_umis") for b in BASES]
+        for b, count in zip(BASES, base_counts):
+            merged[col[b + "_umis"]] = count
+        merged[col["deletion_umis"]] = total("deletion_umis")
+        merged[col["ambiguous_umis"]] = total("ambiguous_umis")
+        rate = snv_error_rate(args.rates, base_counts, best[col["ref"]], best[col["alt"]], best[col["gene_strand"]])
+        merged[col["error_rate"]] = "%.3g" % rate
     merged[col["error_pvalue"]] = "%.3g" % binom.sf(alt - 1, depth, rate)
     # the homopolymer flag depends on the reference only, so it is the same in every record
     homopolymer = any("homopolymer" in r[col["unreliable"]] for r in records)
@@ -1181,7 +1228,7 @@ def parse_args():
     parser.add_argument("--min_alt_barcodes", type=int, default=10,
                         help="minimal number of barcodes with an alt molecule [%(default)s]")
     parser.add_argument("--min_vaf", type=float, default=0.005,
-                        help="minimal fraction of alt molecules among alt + ref molecules [%(default)s]")
+                        help="minimal fraction of alt molecules among callable molecules [%(default)s]")
     parser.add_argument("--max_error_pvalue", type=float, default=1e-4,
                         help="maximal binomial p-value of the alt molecules under the class error rate [%(default)s]")
     parser.add_argument("--error_rates", help="error rates per class (PREFIX.error_rates.tsv of an earlier run) "
@@ -1190,8 +1237,7 @@ def parse_args():
                         help="fraction of molecules (random loci) used to estimate error rates [%(default)s]")
     parser.add_argument("--seed", type=int, default=0, help="random seed for the error rate sample [%(default)s]")
     parser.add_argument("--consensus", type=float, default=0.5,
-                        help="a molecule is alt (ref) if strictly more than this fraction of its reads covering "
-                             "the site are alt (ref) [%(default)s]")
+                        help="fraction of covering reads a consensus base or indel state must exceed [%(default)s]")
     parser.add_argument("--max_indel_len", type=int, default=10, help="maximal indel length [%(default)s]")
     parser.add_argument("--end_distance", type=int, default=20,
                         help="unreliable read_end: alt within this many aligned bases of the alignment end "

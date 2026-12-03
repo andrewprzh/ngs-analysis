@@ -8,7 +8,7 @@
 """Phase 2 region filter: is a variant enriched in a pre-defined tissue region?
 
 For every variant from call_variants.py, alt and depth UMIs are summed over the barcodes of each region, and each
-region is compared with all other regions by a one-sided Fisher's exact test (alt vs ref UMIs, region vs rest), as in
+region is compared with all other regions by a one-sided Fisher's exact test (alt vs other callable UMIs, region vs rest), as in
 celltype_filter.py. The regions are tested twice:
   - over all barcodes with a region (cells "All");
   - within each cell type of --cell_types (or of --types): the type's barcodes in the region against the type's

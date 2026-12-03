@@ -8,7 +8,7 @@
 """Phase 2 cell-type filter: is a variant enriched in a cell type?
 
 For every variant from call_variants.py and every cell type, alt and depth UMIs are summed over the barcodes of that
-type and compared with all other typed barcodes by a one-sided Fisher's exact test (alt vs ref UMIs, type vs rest;
+type and compared with all other typed barcodes by a one-sided Fisher's exact test (alt vs other callable UMIs, type vs rest;
 computed as the hypergeometric upper tail). P-values are corrected by Benjamini-Hochberg over all variant x type
 tests. Barcodes without a cell type are ignored. With --restrict_to only the variants also called in another call
 set are tested (e.g. sites called on both sequencing platforms), and BH runs over their tests only.

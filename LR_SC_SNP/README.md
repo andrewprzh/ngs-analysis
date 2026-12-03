@@ -42,16 +42,19 @@ call_variants.py --read_info SAMPLE.read_info.tsv.gz --umi_groups SAMPLE.UMI_fil
 - **Variants:**
   - SNVs, and indels up to `--max_indel_len` (10) bp.
   - Indels are left-aligned. Indels next to introns, clips or alignment ends are ignored.
-- **One UMI is one piece of evidence.** At each site, consider the reads of a molecule that cover it:
-  - the molecule is **alt** if strictly more than `--consensus` (0.5) of them carry the allele;
-  - it is **ref** if strictly more than 0.5 carry the reference;
-  - otherwise it is a **no call**, counted neither in alt nor in depth.
+- **One UMI is one piece of evidence.** A SNV molecule votes for the A, C, G or T present in strictly more than
+  `--consensus` (default 0.5) of its covering reads. Every allele at the position uses the same denominator,
+  including consensus bases below the discovery cutoff. Ties, ambiguous calls and deletions are excluded from SNV
+  depth. Reads skipping the position in an intron supply no vote. Indel depth counts alt and ref consensus molecules.
 - **Reporting:** a variant is reported when all of these hold:
   - at least `--min_alt_umis` (10) alt molecules, from at least `--min_alt_barcodes` (10) barcodes;
   - VAF at least `--min_vaf` (0.005);
   - more alt molecules than sequencing errors explain: the binomial p-value of alt out of depth molecules, at the
     variant class's error rate, is at most `--max_error_pvalue` (1e-4).
 - **Error classes:** SNVs by transcript-strand change; indels by type, length (1, 2, 3+) and homopolymer length (1–5, 6+).
+  For a SNV, the binomial screen weights the source-to-alt class rates by the observed non-target consensus counts.
+  An all-alt site uses the reference-to-alt rate. The `error_class` column identifies the reference-to-alt class
+  and `error_rate` gives the effective rate used in the test.
 - **Error rates** are estimated before calling, on random loci holding `--error_sample_fraction` (5%) of molecules:
   - they are per-read errors at every covered position, from single-read molecules;
   - alleles in at least 10% (and at least 3) of the reads at a position are left out as likely variants;
@@ -86,7 +89,10 @@ call_variants.py --read_info SAMPLE.read_info.tsv.gz --umi_groups SAMPLE.UMI_fil
     - alt / depth / no-call UMIs, VAF, alt barcodes, covered barcodes;
     - error class, error rate and the error test's p-value;
     - `alt_end_fraction` (share of alt reads with the site within `--end_distance` of an alignment end);
-    - `unreliable`.
+    - `unreliable`;
+    - genomic `A_umis`, `C_umis`, `G_umis`, `T_umis` (sum to SNV depth) and `deletion_umis` (the subset of SNV
+      no-calls with a consensus deletion at that base). `ambiguous_umis` counts the remaining SNV no-calls,
+      including ties and ambiguous query bases. These six columns contain `.` on indel rows.
   - **`PREFIX.barcode_counts.tsv.gz`:** variant, barcode, alt UMIs and depth UMIs, for every barcode with depth > 0.
   - **`PREFIX.error_rates.tsv`:** per class: errors, depth, excluded sites and rate, with pooled rates per type and length.
 - **Algorithm.** Overlapping genes are merged into loci, and each locus is read up to three times:
@@ -110,7 +116,7 @@ call_variants.py --read_info SAMPLE.read_info.tsv.gz --umi_groups SAMPLE.UMI_fil
   - Requiring both calls removes platform-specific sequencing errors and 25–45x of the ONT tests. On the first
     Stereo-seq run, this recovered 3–13 more region passers per ONT sample.
 - **`celltype_filter.py`:** `--sites --barcode_counts --cell_types barcode_types.tsv -o PREFIX`.
-  - For each variant and type: a one-sided Fisher's exact test of alt vs ref UMIs in the type against all other typed
+  - For each variant and type: a one-sided Fisher's exact test of alt vs other callable UMIs in the type against all other typed
     barcodes. BH correction is across all variant × type tests.
   - Outputs: `PREFIX.celltype_tests.tsv` and `PREFIX.celltype_sites.tsv` (best type and the significant types).
   - A variant whose typed UMIs all fall in one type cannot be tested. The sites table then gives that type and its
