@@ -147,6 +147,17 @@ call_variants.py --read_info SAMPLE.read_info.tsv.gz --umi_groups SAMPLE.UMI_fil
   - Output: `PREFIX.spatial_sites.tsv` with Moran's I, z, analytic p and q, permutation p, final q and pass.
 - **`make_bin_cells.py`:** groups grid barcodes into square bins as pseudo-cells, e.g. Visium HD 2 µm into 8 µm when
   there is no segmentation.
+- **`make_cell_tables.py`:** the filter tables (`barcode2spot`, `barcode_types`, `barcode_to_cell`, `cell_coords`) for
+  any platform, the general form of `make_stereo_cell_tables.py`.
+  - Inputs: a cell annotation (CSV or TSV, columns named by options) and an optional barcode → cell map. Without the
+    map a barcode is its own cell: single-cell, Visium spots, Visium HD 8 µm bins.
+  - A cell is typed only if it is a singlet (`--singlet_column`), its type maps through `--type_map` and is in
+    `--types`. Cells without a region (after `--region_map`, or in `--exclude_regions`) are dropped.
+  - `--check_labeled_allinfo` fails the run when fewer than 99% of the reads of an earlier labelled allinfo
+    (`TYPE_REGION`, barcode) get the same labels.
+- **`visium_hd_spot_barcodes.py`:** replaces Visium HD `BC1|BC2` sequences in IsoQuant barcoded reads tables with 2, 8
+  or 16 µm spot ids (spaceranger `barcode_seq_to_spots.tsv`). IsoQuant then deduplicates UMIs within spots of that
+  size. `--check_allinfo` fails the run when fewer than 99% of the reads of an earlier allinfo get the same spot.
 
 ## 3. Running on real data (to be completed when the data is provided)
 The first target is PacBio Kinnex long reads with Visium HD, from one mouse brain section (GRCm39, GENCODE vM36 basic).
@@ -159,6 +170,12 @@ The steps and inputs, as far as they are known now:
 3. **Spatial filter** needs IsoQuant barcode → cell and cell → coordinates. For the existing real section:
    - IsoQuant reports Visium HD barcodes as `BC1|BC2` sequences. The spaceranger table
      `/abga/work/andreyp/data/visium/spaceranger/barcode_seq_to_2um.tsv` maps them to 2 µm bins (`s_002um_RRRRR_CCCCC`).
+   - **Row and column are swapped in this table** (and in `barcode_seq_to_spots.tsv`) relative to the bin ids of the
+     segmentation and the Zenodo labels. Use `visium_hd_spot_barcodes.py --transpose`.
+     - Without the swap, 0.03% of V1_PB reads get the paper's spot, and marker genes are at background in every cell
+       type.
+     - With it, Plp1 reads are 78% in Oligo cells (19% of typed reads overall) and Slc17a7 reads 74% in ExciteNeuron
+       (24%).
    - The segmentation `FromJustine/InDel_matrix_gen/Bin_to_Cell.csv`, in `/abga/work/andreyp/data/spatial_indel/`, maps
      2 µm bins (column `barcode`) to `cell_id`, with `in_nucleus` and `in_cell`. It has 77,759 cells.
    - `Cell_Labels.csv`, in the same folder, gives `cell_id → x, y, celltype`. About 47K cells are typed "other".
@@ -170,6 +187,36 @@ The steps and inputs, as far as they are known now:
    - Homopolymer indels, which are PacBio's main error mode: `homopolymer`.
    - Germline differences from the reference: high VAF in all cells, so they should not pass the pattern filters.
    - Paralog mismapping: clusters of calls with identical alt counts. There is no flag for it yet.
+
+### Runs (started 2026-11-02)
+Each dataset has a driver, `snv/run_somatic.sh`, adapted from `/abga/work/andreyp/stereo/somatic/run_somatic.sh`,
+with outputs and `REPORT.md` in the same `snv/` folder. The drivers reuse the old BAMs and barcode calls, and rerun
+IsoQuant with the dataset's extended annotation.
+- **Visium HD (Michielsen et al.)**, `/abga/work/andreyp/visium/isoquant/jan26/snv/`:
+  - **Samples:** V1_PB, V1_ONT (the same section), V3_PB, V2_ONT. GTF: `Stereo.ALL.extended_annotation.gtf`.
+  - **Labels** come from the Zenodo `visiumhd_data_analysis` folder.
+    - V1 is segmented on 2 µm bins: `V1_barcode.CellID.tsv.gz` maps 3.5M bins to 77,759 cells. These are the same
+      tables as Justine's `Bin_to_Cell.csv` and `Cell_Labels.csv` above.
+    - V2 and V3 have no segmentation. Their `barcode.CellID` files only number the 8 µm bins, so the cells are 8 µm bins.
+  - **UMIs are deduplicated as in the paper:** within 2 µm spots for V1 and within 8 µm bins for V2/V3. The raw
+    `BC1|BC2` calls are converted with `visium_hd_spot_barcodes.py --transpose`.
+  - **Types:** the paper's 4 types (Astro, ExciteNeuron, InhibNeuron, Oligo). The paper's labelled allinfo files
+    put the other RCTD singlets (Dopaminergic, Vasc, Cholinergic, …) under "other".
+  - **Filters:**
+    - regions only for V2/V3 (V1 has none);
+    - overlap (`--restrict_to`) only for V1_PB ↔ V1_ONT.
+  - **Checks against the paper's files:** spot ids and labels agree for at least 99.99% of the checked reads.
+- **Visium (Lebrigand et al.)**, `/abga/work/andreyp/analysis/spatial_lebrigand/snv/`:
+  - **Samples:** CBS1 and CBS2, two sections of 55 µm spots. Mode `visium_5prime`; GTF:
+    `Spatial.Lebrigand.extended_annotation.gtf`.
+  - **Regions:** spot clusters are mapped to the 5 Stereo-seq regions (`cluster_to_region.tsv`, from
+    `ct_files/CellTypes_All_All2`); "Outside" spots are dropped.
+  - **Filters:** region and spatial (spot = cell). There is no cell-type filter, since a spot holds several cells.
+- **10x single-nucleus human hippocampus (Joglekar et al.)**, `/abga/work/andreyp/analysis/sc_anoushka/partial_R1/snv/`:
+  - **Samples:** f1–f3 and m1–m3, six donors. Mode `tenX_v3` on the old split-read BAMs; GRCh38; GTF:
+    `SC.Joglekar.extended_annotation.gtf.gz`.
+  - **Types:** the 16 clusters map to the 7 Zenodo types (`cluster_to_type.tsv`).
+  - **Filters:** cell type only.
 
 ## 4. Benchmark on simulated data
 - **Data:**
