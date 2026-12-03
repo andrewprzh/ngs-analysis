@@ -113,6 +113,8 @@ call_variants.py --read_info SAMPLE.read_info.tsv.gz --umi_groups SAMPLE.UMI_fil
   - For each variant and type: a one-sided Fisher's exact test of alt vs ref UMIs in the type against all other typed
     barcodes. BH correction is across all variant × type tests.
   - Outputs: `PREFIX.celltype_tests.tsv` and `PREFIX.celltype_sites.tsv` (best type and the significant types).
+  - A variant whose typed UMIs all fall in one type cannot be tested. The sites table then gives that type and its
+    counts, with `.` statistics and pass 0.
 - **`region_filter.py`:** `--sites --barcode_counts --barcode_regions TSV [--region_column N] [--cell_types TSV --types A,B] -o PREFIX`.
   - The same one-sided Fisher test as the cell-type filter, for pre-defined tissue regions: each region against all
     other regions. UMIs are pooled over the region, so it has more power than Moran's I.

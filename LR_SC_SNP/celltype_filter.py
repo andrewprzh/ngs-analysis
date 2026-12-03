@@ -15,7 +15,9 @@ set are tested (e.g. sites called on both sequencing platforms), and BH runs ove
 
 Outputs:
   PREFIX.celltype_tests.tsv  one line per variant and cell type with depth in the type;
-  PREFIX.celltype_sites.tsv  one line per variant: best type, its statistics, all types passing --fdr.
+  PREFIX.celltype_sites.tsv  one line per variant: best type, its statistics, all types passing --fdr. A variant
+                             whose typed UMIs all fall in one type cannot be tested: that type and its counts are
+                             reported with "." statistics and pass 0. Without typed UMIs the type is "." with 0 0.
 """
 
 import argparse
@@ -143,7 +145,14 @@ def main():
         for vid in variant_ids:
             idx = by_variant.get(vid)
             if not idx:
-                outf.write("%s\t.\t0\t0\t.\t.\t.\t.\t.\t.\t0\n" % vid)
+                typed = numpy.flatnonzero(counts[vid][1]) if vid in counts else []
+                if len(typed) == 1:
+                    # all typed UMIs in one type: no rest to test against, report the type's counts
+                    t = typed[0]
+                    a_t, d_t = counts[vid][0][t], counts[vid][1][t]
+                    outf.write("%s\t%s\t%d\t%d\t%.4f\t.\t.\t.\t.\t.\t0\n" % (vid, types[t], a_t, d_t, a_t / d_t))
+                else:
+                    outf.write("%s\t.\t0\t0\t.\t.\t.\t.\t.\t.\t0\n" % vid)
                 continue
             best = min(idx, key=lambda i: (pvalues[i], -odds[i]))
             _, t, a_t, d_t, a_r, d_r = tests[best]
@@ -153,8 +162,10 @@ def main():
             outf.write("%s\t%s\t%d\t%d\t%.4f\t%.4f\t%.3f\t%.3g\t%.3g\t%s\t%d\n" %
                        (vid, types[t], a_t, d_t, a_t / d_t, a_r / d_r if d_r else 0, odds[best], pvalues[best],
                         qvalues[best], ",".join(significant) if significant else ".", is_pass))
-    print("Variants: %d, with typed barcodes: %d, tests: %d, passing FDR %g: %d" %
-          (len(variant_ids), len(by_variant), len(tests), args.fdr, passed))
+    typed = sum(1 for vid in variant_ids if vid in counts and counts[vid][1].any())
+    print("Variants: %d, with typed barcodes: %d, tested: %d, in one type only (untested): %d, tests: %d, "
+          "passing FDR %g: %d" % (len(variant_ids), typed, len(by_variant), typed - len(by_variant), len(tests),
+                                  args.fdr, passed))
 
 
 if __name__ == "__main__":
