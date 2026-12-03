@@ -33,12 +33,13 @@ All reported sites are kept; the column `unreliable` lists reasons to doubt a si
                (read_info);
   homopolymer  an indel overlapping or next to (1 bp) a reference run of at least --homopolymer_flag_len bases.
 
-Each locus (overlapping genes merged) is read up to three times: the first pass counts molecules with at least one
+Before calling, gene spans are extended to include all retained primary member alignments on the assigned
+chromosome. Overlapping spans are merged so that all evidence at each site is in one locus.
+Each locus is read up to three times: the first pass counts molecules with at least one
 alt read per allele (an upper bound for the consensus count, used to select candidates), the second pass computes the
 molecule consensus at the candidate sites (totals and alt molecules per barcode) and applies the cut-offs, and the
 third pass, for loci with reported sites, counts depth per barcode, alt read positions and alt molecule strands
-at those sites only. Reads of a UMI group can extend past the locus of their molecule, so two loci can report the
-same allele; such records count different molecules and are merged into one.
+at those sites only.
 
 Outputs:
   PREFIX.sites.tsv              one line per variant allele;
@@ -199,6 +200,34 @@ def split_umi_groups(umi_groups, chr_files, tmp_dir):
     return {chr_id: f for chr_id, f in group_files.items() if chr_id in handles}
 
 
+def extend_gene_spans(bam, chr_id, molecule_file, group_file, spans):
+    """Include every eligible primary alignment before dividing the chromosome into loci."""
+    bounds = {gene: [start, end, n] for gene, (start, end, n) in spans.items()}
+    read_bounds = {}
+    with open(molecule_file) as molecules:
+        for line in molecules:
+            rep, gene, _, _ = line.rstrip("\n").split("\t")
+            read_bounds[rep] = bounds[gene]
+    if group_file:
+        with open(group_file) as groups:
+            for line in groups:
+                rep, members = line.rstrip("\n").split("\t")
+                span = read_bounds.get(rep)
+                if span is not None:
+                    for member in members.split(","):
+                        read_bounds[member] = span
+
+    # A member can lie wholly outside its representative's span. Scan each input BAM once per assigned
+    # chromosome; sorting alignments across BAMs is unnecessary for min/max bounds.
+    for source in bam.bams:
+        for aln in source.fetch(chr_id):
+            span = read_bounds.get(aln.query_name)
+            if span is not None and eligible_alignment(aln):
+                span[0] = min(span[0], aln.reference_start)
+                span[1] = max(span[1], aln.reference_end)
+    return bounds
+
+
 def merge_loci(spans):
     """Merge overlapping gene spans into loci: list of (start, end, genes, molecule count)."""
     loci = []
@@ -212,13 +241,15 @@ def merge_loci(spans):
     return loci
 
 
-def make_jobs(chr_files, group_files, gene_spans, chr_order, tmp_dir, threads):
+def make_jobs(chr_files, group_files, gene_spans, bam, tmp_dir, threads):
     """Split each chromosome into jobs of consecutive loci with similar molecule counts; write per-job inputs."""
     total = sum(n for spans in gene_spans.values() for _, _, n in spans.values())
     target = max(10000, total // (threads * 8))
     jobs = []
+    chr_order = {c: i for i, c in enumerate(bam.references)}
     for chr_id in sorted(chr_files, key=lambda c: chr_order.get(c, len(chr_order))):
-        loci = merge_loci(gene_spans[chr_id])
+        bounds = extend_gene_spans(bam, chr_id, chr_files[chr_id], group_files.get(chr_id), gene_spans[chr_id])
+        loci = merge_loci(bounds)
         chr_jobs, current, count = [], [], 0
         for locus in loci:
             current.append(locus)
@@ -252,6 +283,7 @@ def make_jobs(chr_files, group_files, gene_spans, chr_order, tmp_dir, threads):
                     group_handles[rep_job[read_id]].write(line)
         for f in group_handles:
             f.close()
+        del rep_job
         for p, job_loci in zip(prefixes, chr_jobs):
             jobs.append((p, chr_id, [(s, e) for s, e, _, _ in job_loci], [n for _, _, _, n in job_loci]))
     return jobs
@@ -421,23 +453,19 @@ class BamSet:
             bam.close()
 
 
+def eligible_alignment(aln):
+    return not (aln.is_unmapped or aln.is_secondary or aln.is_supplementary) and aln.reference_end is not None
+
+
 def locus_alignments(bam, chr_id, start, end, molecules, locus_index):
     """Primary alignments of reads belonging to molecules of this locus, as (molecule, alignment)."""
     for aln in bam.fetch(chr_id, start, end):
-        if aln.is_unmapped or aln.is_secondary or aln.is_supplementary or aln.cigartuples is None:
+        if not eligible_alignment(aln):
             continue
         m = molecules.read_to_mol.get(aln.query_name)
         if m is None or molecules.locus[m] != locus_index:
             continue
         yield m, aln
-
-
-def reference_window(bam, chr_id, start, end, molecules, locus_index, fasta, max_indel_len):
-    lo, hi = start, end
-    for _, aln in locus_alignments(bam, chr_id, start, end, molecules, locus_index):
-        lo = min(lo, aln.reference_start)
-        hi = max(hi, aln.reference_end)
-    return Reference(fasta, chr_id, lo - 1000, hi + 1000)
 
 
 class KeyCounter:
@@ -1012,14 +1040,14 @@ def report_sites(chr_id, sites, acc, molecules, ref, args, sites_out, barcodes_o
         counts = [int(x[c]) for x in (acc.alt_reads, acc.alt_reads_near_end, acc.alt_plus, acc.alt_minus)]
         end_fraction, editing, unreliable = unreliable_reasons(
             counts, near_homopolymer(ref, pos, ref_bases, vtype, args), ref_bases, alt_bases, vtype, tx_change, args)
-        # the raw counts (HIDDEN_COLUMNS) are kept for merging records of the same allele and dropped in main
+        base_columns = ["."] * 6
+        if vtype == "SNV":
+            base_columns = acc.base_counts[c].tolist() + [acc.deletions[c], acc.no_call[c] - acc.deletions[c]]
         sites_out.write("\t".join(map(str, [
             chr_id, pos, variant_id, ref_bases, alt_bases, vtype, gene_id, ",".join(sorted(gene_counts)), strand,
             tx_change, editing, hp, alt_umis, depth, int(acc.no_call[c]), "%.4f" % (alt_umis / depth),
             a_hi - a_lo, d_hi - d_lo, cls, "%.3g" % rate, "%.3g" % pvalue, "%.3f" % end_fraction,
-            unreliable] + (acc.base_counts[c].tolist() + [acc.deletions[c], acc.no_call[c] - acc.deletions[c]]
-                           if vtype == "SNV" else ["."] * 6)
-            + counts)) + "\n")
+            unreliable] + base_columns)) + "\n")
         alt_by_bc = dict(zip((alt_keys[a_lo:a_hi] % n_bc).tolist(), alt_counts[a_lo:a_hi].tolist()))
         for bc, d in zip((depth_keys[d_lo:d_hi] % n_bc).tolist(), depth_counts[d_lo:d_hi].tolist()):
             barcodes_out.write("%s\t%s\t%d\t%d\n" % (variant_id, molecules.barcode_list[bc], alt_by_bc.get(bc, 0), d))
@@ -1048,7 +1076,7 @@ def process_job(job):
         for locus_index, (start, end) in enumerate(loci):
             if selected is not None and locus_index not in selected:
                 continue
-            ref = reference_window(bam, chr_id, start, end, molecules, locus_index, fasta, args.max_indel_len)
+            ref = Reference(fasta, chr_id, start - 1000, end + 1000)
             stats["loci"] += 1
             if estimate:
                 count_read_errors(bam, chr_id, start, end, molecules, locus_index, ref, args, class_counts)
@@ -1078,101 +1106,18 @@ SITES_HEADER = ["#chrom", "pos", "variant_id", "ref", "alt", "type", "gene_id", 
                 "tx_change", "editing_like", "homopolymer_len", "alt_umis", "depth_umis", "no_call_umis", "vaf",
                 "alt_barcodes", "covered_barcodes", "error_class", "error_rate", "error_pvalue", "alt_end_fraction",
                 "unreliable", "A_umis", "C_umis", "G_umis", "T_umis", "deletion_umis", "ambiguous_umis"]
-# raw counts after the site columns of the job outputs, for merging records of the same allele
-HIDDEN_COLUMNS = ["alt_reads", "alt_reads_near_end", "alt_plus", "alt_minus"]
-
-
-def merge_site_records(records, barcode_counts, args):
-    """One record from the records of an allele reported by several loci, which count different molecules."""
-    col = {name.lstrip("#"): i for i, name in enumerate(SITES_HEADER + HIDDEN_COLUMNS)}
-    best = max(records, key=lambda r: int(r[col["alt_umis"]]))
-    merged = list(best)
-
-    def total(name):
-        return sum(int(r[col[name]]) for r in records)
-
-    alt, depth = total("alt_umis"), total("depth_umis")
-    merged[col["alt_genes"]] = ",".join(sorted({g for r in records for g in r[col["alt_genes"]].split(",") if g}))
-    merged[col["alt_umis"]], merged[col["depth_umis"]] = alt, depth
-    merged[col["no_call_umis"]] = total("no_call_umis")
-    merged[col["vaf"]] = "%.4f" % (alt / depth)
-    merged[col["alt_barcodes"]] = sum(1 for a, _ in barcode_counts.values() if a)
-    merged[col["covered_barcodes"]] = len(barcode_counts)
-    rate = class_rate(args.rates, best[col["error_class"]])
-    if best[col["type"]] == "SNV":
-        base_counts = [total(b + "_umis") for b in BASES]
-        for b, count in zip(BASES, base_counts):
-            merged[col[b + "_umis"]] = count
-        merged[col["deletion_umis"]] = total("deletion_umis")
-        merged[col["ambiguous_umis"]] = total("ambiguous_umis")
-        rate = snv_error_rate(args.rates, base_counts, best[col["ref"]], best[col["alt"]], best[col["gene_strand"]])
-        merged[col["error_rate"]] = "%.3g" % rate
-    merged[col["error_pvalue"]] = "%.3g" % binom.sf(alt - 1, depth, rate)
-    # the homopolymer flag depends on the reference only, so it is the same in every record
-    homopolymer = any("homopolymer" in r[col["unreliable"]] for r in records)
-    end_fraction, editing, unreliable = unreliable_reasons(
-        [total(name) for name in HIDDEN_COLUMNS], homopolymer, best[col["ref"]], best[col["alt"]],
-        best[col["type"]], best[col["tx_change"]], args)
-    merged[col["alt_end_fraction"]] = "%.3f" % end_fraction
-    merged[col["editing_like"]], merged[col["unreliable"]] = editing, unreliable
-    return merged[:len(SITES_HEADER)]
 
 
 def write_outputs(jobs, args):
-    """Concatenate the job outputs in job order, merging the records of alleles reported by several loci.
-    Returns the number of merged alleles."""
-    seen, duplicated = set(), set()
-    for job_prefix, _, _, _ in jobs:
-        for line in open(job_prefix + ".sites.tsv"):
-            vid = line.split("\t", 3)[2]
-            (duplicated if vid in seen else seen).add(vid)
-    del seen
-    records = defaultdict(list)  # duplicated variant id -> its site records (split lines)
-    dup_jobs = set()
-    for j, (job_prefix, _, _, _) in enumerate(jobs):
-        for line in open(job_prefix + ".sites.tsv"):
-            v = line.rstrip("\n").split("\t")
-            if v[2] in duplicated:
-                records[v[2]].append(v)
-                dup_jobs.add(j)
-    barcode_counts = defaultdict(lambda: defaultdict(lambda: [0, 0]))  # variant -> barcode -> [alt, depth]
-    for j in sorted(dup_jobs):
-        for line in open(jobs[j][0] + ".barcodes.tsv"):
-            vid, barcode, alt, depth = line.rstrip("\n").split("\t")
-            if vid in duplicated:
-                counts = barcode_counts[vid][barcode]
-                counts[0] += int(alt)
-                counts[1] += int(depth)
-
-    sites_written, barcodes_written = set(), set()
-    n_columns = len(SITES_HEADER)
+    """Write site and barcode tables in genomic job order. Each allele belongs to one locus."""
     with open(args.output + ".sites.tsv", "w") as sites_out, \
             gzip.open(args.output + ".barcode_counts.tsv.gz", "wt", compresslevel=1) as bc_out:
         sites_out.write("\t".join(SITES_HEADER) + "\n")
         bc_out.write("#variant_id\tbarcode\talt_umis\tdepth_umis\n")
-        for j, (job_prefix, _, _, _) in enumerate(jobs):
-            for line in open(job_prefix + ".sites.tsv"):
-                v = line.rstrip("\n").split("\t")
-                if v[2] not in duplicated:
-                    sites_out.write("\t".join(v[:n_columns]) + "\n")
-                elif v[2] not in sites_written:
-                    sites_written.add(v[2])
-                    sites_out.write("\t".join(map(str, merge_site_records(records[v[2]], barcode_counts[v[2]], args)))
-                                    + "\n")
-            with open(job_prefix + ".barcodes.tsv") as inf:
-                if j not in dup_jobs:
-                    shutil.copyfileobj(inf, bc_out)
-                    continue
-                for line in inf:
-                    vid = line.split("\t", 1)[0]
-                    if vid not in duplicated:
-                        bc_out.write(line)
-                    elif vid not in barcodes_written:
-                        # all barcodes of a merged allele at its first line, so its lines stay consecutive
-                        barcodes_written.add(vid)
-                        for barcode, (alt, depth) in barcode_counts[vid].items():
-                            bc_out.write("%s\t%s\t%d\t%d\n" % (vid, barcode, alt, depth))
-    return len(duplicated)
+        for job_prefix, _, _, _ in jobs:
+            with open(job_prefix + ".sites.tsv") as sites, open(job_prefix + ".barcodes.tsv") as barcodes:
+                shutil.copyfileobj(sites, sites_out)
+                shutil.copyfileobj(barcodes, bc_out)
 
 
 def load_error_rates(fname):
@@ -1259,12 +1204,12 @@ def main():
     tmp_dir = args.output + ".tmp"
     os.makedirs(tmp_dir, exist_ok=True)
 
-    with BamSet(args.bam) as bam:
-        chr_order = {c: i for i, c in enumerate(bam.references)}
     gene_types = set(args.gene_assignment_types.split(","))
     chr_files, gene_spans = split_read_info(args.read_info, gene_types, tmp_dir)
     group_files = split_umi_groups(args.umi_groups, chr_files, tmp_dir)
-    jobs = make_jobs(chr_files, group_files, gene_spans, chr_order, tmp_dir, args.threads)
+    logger.info("Scanning primary alignments to set locus boundaries")
+    with BamSet(args.bam) as bam:
+        jobs = make_jobs(chr_files, group_files, gene_spans, bam, tmp_dir, args.threads)
     logger.info("Processing %d loci in %d jobs" % (sum(len(j[2]) for j in jobs), len(jobs)))
 
     with Pool(args.threads) as pool:
@@ -1293,9 +1238,8 @@ def main():
             logger.info("Job %d / %d done (%s): %s" % (done, len(jobs), chr_id,
                                                         ", ".join("%s %d" % kv for kv in stats.items())))
 
-    merged = write_outputs(jobs, args)
+    write_outputs(jobs, args)
     logger.info("Total: " + ", ".join("%s %d" % kv for kv in totals.items()))
-    logger.info("Alleles reported by two or more loci, merged into one record: %d" % merged)
     logger.info("Saved %s.sites.tsv and %s.barcode_counts.tsv.gz" % (args.output, args.output))
     if not args.keep_tmp:
         shutil.rmtree(tmp_dir)

@@ -95,18 +95,20 @@ call_variants.py --read_info SAMPLE.read_info.tsv.gz --umi_groups SAMPLE.UMI_fil
       including ties and ambiguous query bases. These six columns contain `.` on indel rows.
   - **`PREFIX.barcode_counts.tsv.gz`:** variant, barcode, alt UMIs and depth UMIs, for every barcode with depth > 0.
   - **`PREFIX.error_rates.tsv`:** per class: errors, depth, excluded sites and rate, with pooled rates per type and length.
-- **Algorithm.** Overlapping genes are merged into loci, and each locus is read up to three times:
+- **Algorithm.** Before forming loci, the caller scans each indexed BAM on chromosomes with retained molecules.
+  It extends each gene's span from `read_info` to contain the primary alignments of all its retained UMI group
+  members on the assigned chromosome, including members entirely outside their representative's span.
+  Overlapping spans form one locus. All molecules covering a site are therefore considered together before
+  applying any cutoff. The read-to-gene lookup for this scan is held one chromosome at a time.
+  Each locus is then read up to three times:
   1. Count molecules with at least one alt read, an upper bound that selects the candidates.
   2. Compute the molecule consensus at the candidates: totals and alt molecules per barcode. Apply the cut-offs and the error test.
   3. Only for loci with reported sites: count depth per barcode, alt read positions and alt molecule strands at those sites.
-  - Reads of a UMI group can extend past the locus of their molecule (the locus span comes from the representative
-    read), so two loci can report the same allele. Their records count different molecules and are merged into one
-    when the job outputs are concatenated: UMIs and per-barcode counts are summed, and the error test and flags are
-    recomputed. This happened for 1 of 453K sites on Stereo-seq S2_AE_ONT and 3 sites in the 10x simulation.
   - Depth per barcode is left out of pass 2 on purpose. At deep loci, pass 1 keeps nearly every covered position
     (errors alone pass it), and almost every (candidate, barcode) pair is covered. Counting them all took most of the
     time and up to 50 GB per worker.
-  - A full 20M-read 10x dataset takes 35–50 min on 30 threads, and the 50M-read Visium HD dataset about 2 h.
+  - Before the alignment-boundary scan and multiallelic counting changes, the 20M-read 10x dataset took 35–50 min
+    on 30 threads and the 50M-read Visium HD dataset about 2 h.
 
 ## 2. Phase 2 filters
 - **All three filters take `--restrict_to SITES`:** only the variants also present in another call set are tested,

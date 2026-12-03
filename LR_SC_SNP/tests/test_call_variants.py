@@ -1,3 +1,4 @@
+import copy
 import csv
 import gzip
 import subprocess
@@ -63,10 +64,16 @@ class CallerTest(unittest.TestCase):
         result = subprocess.run(cmd, cwd=self.work, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         with (self.work / "result.sites.tsv").open() as f:
-            sites = {r["variant_id"]: r for r in csv.DictReader(f, delimiter="\t")}
+            sites = {}
+            for r in csv.DictReader(f, delimiter="\t"):
+                self.assertNotIn(r["variant_id"], sites)
+                sites[r["variant_id"]] = r
         with gzip.open(self.work / "result.barcode_counts.tsv.gz", "rt") as f:
-            barcodes = {(r["#variant_id"], r["barcode"]): (int(r["alt_umis"]), int(r["depth_umis"]))
-                        for r in csv.DictReader(f, delimiter="\t")}
+            barcodes = {}
+            for r in csv.DictReader(f, delimiter="\t"):
+                key = (r["#variant_id"], r["barcode"])
+                self.assertNotIn(key, barcodes)
+                barcodes[key] = (int(r["alt_umis"]), int(r["depth_umis"]))
         return sites, barcodes
 
     def test_multiallelic_consensus(self):
@@ -122,6 +129,51 @@ class CallerTest(unittest.TestCase):
         with (self.work / "result.error_rates.tsv").open() as f:
             row = next(r for r in csv.DictReader(f, delimiter="\t") if r["#error_class"] == "SNV:T>C")
         self.assertEqual((row["alt"], row["depth"]), ("1", str(6 * 21 - 1)))
+
+    def test_reads_cross_representative_loci(self):
+        for i in range(10):
+            seq = list("A" * 135)
+            if i < 6:
+                seq[90 - 10] = "G"
+            seq[100 - 10] = "G"
+            self.group("left", f"L{i}", [(10, "60M", "A" * 60), (10, "135M", "".join(seq)),
+                                         (175, "21M", "A" * 10 + "C" + "A" * 10)])
+        for i in range(20):
+            seq = list("A" * 85)
+            if i < 6:
+                seq[90 - 80] = "G"
+            self.group("right", f"R{i}", [(80, "85M", "".join(seq))])
+
+        sites, bc = self.call("-t", "2")
+        split, left_only, detached = "chr1:91:A:G", "chr1:101:A:G", "chr1:186:A:C"
+        self.assertEqual(set(sites), {split, left_only, detached})
+        for vid, expected in [(split, ("12", "30", "left,right")),
+                              (left_only, ("10", "30", "left")), (detached, ("10", "10", "left"))]:
+            r = sites[vid]
+            self.assertEqual((r["alt_umis"], r["depth_umis"], r["alt_genes"]), expected)
+            self.assertEqual((r["alt_barcodes"], r["covered_barcodes"]), expected[:2])
+            self.assertEqual(sum(d for (v, _), (_, d) in bc.items() if v == vid), int(expected[1]))
+        for i in range(20):
+            self.assertEqual(bc[left_only, f"R{i}"], (0, 1))
+            self.assertEqual(bc[split, f"R{i}"], (int(i < 6), 1))
+        # 10/30 fails this threshold; 12/30 passes even though neither gene alone has 10 alt UMIs.
+        filtered, _ = self.call("--min_vaf", "0.35")
+        self.assertEqual(set(filtered), {split, detached})
+
+    def test_only_retained_primary_alignments_join_loci(self):
+        self.group("left", "L", [(10, "20M", "A" * 20)])
+        self.group("right", "R", [(90, "20M", "A" * 20)])
+        for flag in (256, 2048):
+            extra = copy.copy(self.alignments[0])
+            extra.flag = flag
+            extra.reference_start = 90
+            self.alignments.append(extra)
+        # A group assigned to the left gene whose representative fails the barcode filter.
+        self.group("left", ".", [(19, "20M", "A" * 20), (10, "100M", "A" * 100)])
+        self.call("--keep_tmp")
+        with (self.work / "result.tmp" / "job0.molecules.tsv").open() as f:
+            self.assertEqual([(v[1], v[4]) for v in (line.rstrip().split("\t") for line in f)],
+                             [("left", "0"), ("right", "1")])
 
 
 if __name__ == "__main__":
