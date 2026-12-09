@@ -478,8 +478,8 @@ for i, (reads, n_sec, n_supp, capped) in results.items():
             cls = "SNV:" + ch
         else:
             ref_win = cv.Reference(FASTA_MAIN, s["chrom"], s["pos"] - 50, s["pos"] + 50)
-            hp_len = cv.homopolymer_length(ref_win, s["pos"])
-            cls = cv.indel_class(s["type"], abs(len(s["alt"]) - len(s["ref"])), hp_len)
+            hp_len = cv.homopolymer_context(ref_win, s["pos"])
+            cls = cv.error_class(s["type"], s["ref"], s["alt"], ".", hp_len, ref_win, s["pos"])
         s["error_class"] = cls
     d = s["est_depth_umis"]
     a = s["est_alt_umis"]

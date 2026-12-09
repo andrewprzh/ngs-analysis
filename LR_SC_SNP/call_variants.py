@@ -23,7 +23,8 @@ Error rates are estimated first, on random loci holding --error_sample_fraction 
 molecules: per-read errors at all covered positions, from molecules with a single read, leaving out alleles seen in
 at least 10% (and at least 3) of the reads at a position. A class with fewer than 100 errors uses the rate of its
 closest pooled parent (e.g. DEL:3+:hp6+ -> DEL:3+ -> DEL). Rates can also be given with --error_rates.
-Molecules with several reads need a read majority, so their error rate is lower and the test is conservative.
+Indel calibration counts each eligible read and normalized anchor once per type and length class, using
+common flanks for its ALT and REF observations. The same per-read rates are applied to UMI consensus counts.
 
 All reported sites are kept; the column `unreliable` lists reasons to doubt a site (or "."):
   read_end     in at least --end_fraction of the alt reads the site is within --end_distance aligned bases of the
@@ -847,6 +848,11 @@ def homopolymer_length_left(ref, end):
     return end - start
 
 
+def homopolymer_context(ref, pos):
+    """Full reference run containing the base immediately after the normalized VCF anchor."""
+    return homopolymer_length_left(ref, pos + 1) + homopolymer_length(ref, pos) - 1
+
+
 def nearby_homopolymer(ref, lo, hi):
     """Length of the longest reference run of identical bases (not N) overlapping [lo, hi)."""
     best = 0
@@ -864,25 +870,31 @@ def describe_allele(key, ref):
     if isinstance(key, tuple):
         s0, seq = key
         anchor = ref.base(s0 - 1)
-        return s0, anchor, anchor + seq, "INS", homopolymer_length(ref, s0)
+        return s0, anchor, anchor + seq, "INS", homopolymer_context(ref, s0)
     pos, code = divmod(key, KEY_SHIFT)
     if code < DEL_BASE:
         hp = max(homopolymer_length_left(ref, pos), homopolymer_length(ref, pos + 1))
         return pos + 1, ref.base(pos), BASES[code], "SNV", hp
     length = code - DEL_BASE + 1
     ref_bases = ref.seq[pos - 1 - ref.start:pos + length - ref.start]
-    return pos, ref_bases, ref_bases[0], "DEL", homopolymer_length(ref, pos)
+    return pos, ref_bases, ref_bases[0], "DEL", homopolymer_context(ref, pos)
 
 
-def indel_class(vtype, length, hp):
-    return "%s:%s:hp%s" % (vtype, "3+" if length >= 3 else length, "6+" if hp >= 6 else hp)
+def indel_class(vtype, length, hp, inside_run=False):
+    group = "3+" if length >= 3 else str(length)
+    hp_label = "hp6+" if hp >= 6 else f"hp{hp}"
+    if vtype == "INS":
+        # A run-expanding single-base insertion normalizes to the start, while interruptions can be internal.
+        location = "interior" if inside_run else "start"
+        return f"INS:{group}:{location}:{hp_label}"
+    return f"{vtype}:{group}:{hp_label}"
 
 
-def error_class(vtype, ref_bases, alt_bases, tx_change, hp):
-    """SNV: transcript-strand change; indels: type, length (1, 2, 3+) and homopolymer length (1-5, 6+)."""
+def error_class(vtype, ref_bases, alt_bases, tx_change, hp, ref, pos):
+    """SNV transcript-strand change or indel class at the normalized anchor."""
     if vtype == "SNV":
         return "SNV:" + (tx_change if tx_change != "." else "%s>%s" % (ref_bases, alt_bases))
-    return indel_class(vtype, abs(len(alt_bases) - len(ref_bases)), hp)
+    return indel_class(vtype, abs(len(alt_bases) - len(ref_bases)), hp, ref.base(pos - 1) == ref.base(pos))
 
 
 def class_rate(rates, cls):
@@ -923,7 +935,7 @@ def describe_candidate(key, c, alt_genes, molecules, ref, locus_strand):
             tx_change = "%s>%s" % (ref_bases, alt_bases)
         else:
             tx_change = "%s>%s" % (COMPLEMENT[ref_bases], COMPLEMENT[alt_bases])
-    cls = error_class(vtype, ref_bases, alt_bases, tx_change, hp)
+    cls = error_class(vtype, ref_bases, alt_bases, tx_change, hp, ref, pos)
     return pos, ref_bases, alt_bases, vtype, hp, gene_id, gene_counts, strand, tx_change, cls
 
 
@@ -935,19 +947,102 @@ def locus_strands(molecules):
     return {loc: max(sorted(c), key=lambda s: c[s]) for loc, c in counts.items()}
 
 
-def homopolymer_arrays(ref):
-    """Run length starting at each position (to the run end), and the full run length at run starts (0 elsewhere)."""
-    n = len(ref.codes)
-    is_start = numpy.ones(n, dtype=bool)
-    is_start[1:] = ref.codes[1:] != ref.codes[:-1]
-    starts = numpy.flatnonzero(is_start)
-    ends = numpy.append(starts[1:], n)
-    run_end = ends[numpy.cumsum(is_start) - 1]
-    hp_from = run_end - numpy.arange(n)
-    hp_start = numpy.zeros(n, dtype=numpy.int64)
-    hp_start[starts] = ends - starts
-    hp_start[ref.codes > 3] = 0
-    return hp_from, hp_start
+def calibration_windows(ref, max_length):
+    """Per length class, the last required flank and possible normalized deletion anchors (reference offsets).
+
+    All possible left-normalized motifs in the class must be distinguishable from REF. Only the motif equal
+    to the next L reference bases can shift L or more positions to the right. When its last base is the
+    preceding reference base, that motif (and the length-L deletion) would instead normalize to the left.
+    """
+    codes = ref.codes
+    n = len(codes)
+    pos = numpy.arange(n)
+    windows = {}
+    for length in range(1, max_length + 1):
+        right = pos + length
+        possible_del = numpy.zeros(n, dtype=bool)
+        if length < n:
+            limit = n - length
+            possible_del[1:limit + 1] = codes[:limit] != codes[length:length + limit]
+            possible_del[1] = True  # the first representable VCF anchor cannot shift left
+            match = (codes[:limit] == codes[length:]) & (codes[:limit] < 4)
+            mismatch = numpy.where(match, limit, pos[:limit])
+            right[:limit] = length + numpy.minimum.accumulate(mismatch[::-1])[::-1]
+            # A normalized insertion can still match the first L-1 reference bases.
+            right[1:limit + 1] = numpy.where(possible_del[1:limit + 1], right[1:limit + 1],
+                                             pos[1:limit + 1] + length - 1)
+        group = min(length, 3)
+        if group in windows:
+            old_right, old_del = windows[group]
+            numpy.maximum(old_right, right, out=old_right)
+            old_del |= possible_del
+        else:
+            windows[group] = right, possible_del
+    return windows
+
+
+def reference_trials(blocks, right):
+    """Number of clean read blocks containing both p-1 and right[p] for each normalized boundary p."""
+    depth = numpy.zeros(len(right), dtype=numpy.int64)
+    if not blocks:
+        return depth
+    starts, ends, counts = numpy.array([(a, b, count) for (a, b), count in blocks.items()]).T
+    # Group anchors with the same window width. Each block contains a contiguous slice of these anchors,
+    # including when the rightmost equivalent placement changes abruptly at a repeat boundary.
+    width = right - numpy.arange(len(right))
+    order = numpy.argsort(width, kind="stable")
+    for anchors in numpy.split(order, 1 + numpy.flatnonzero(numpy.diff(width[order]))):
+        distance = width[anchors[0]]
+        usable = ends - starts >= distance + 2
+        first = numpy.searchsorted(anchors, starts[usable] + 1)
+        last = numpy.searchsorted(anchors, ends[usable] - distance)
+        delta = numpy.zeros(len(anchors) + 1, dtype=numpy.int64)
+        numpy.add.at(delta, first, counts[usable])
+        numpy.add.at(delta, last, -counts[usable])
+        depth[anchors] = numpy.cumsum(delta[:-1])
+    return depth
+
+
+def add_indel_error_counts(ref, windows, blocks, events, class_counts):
+    """Pool REF and observable same-class events once per read and anchor. Exclude likely variants with depth."""
+    run_starts = numpy.r_[0, 1 + numpy.flatnonzero(ref.codes[1:] != ref.codes[:-1])]
+    lengths = numpy.diff(numpy.append(run_starts, len(ref.codes)))
+    hp = numpy.repeat(numpy.minimum(6, lengths), lengths)
+    hp[ref.codes >= 4] = 0
+
+    inside_run = numpy.r_[False, ref.codes[1:] == ref.codes[:-1]]
+    # Encode interior insertion bins as hp + 7, keeping 1..6 for run starts.
+    insertion_bins = hp + 7 * inside_run
+
+    by_class = defaultdict(lambda: defaultdict(list))
+    for (group, vtype, pos, allele), count in events.items():
+        by_class[group, vtype][pos].append(count)
+
+    for group, (right, possible_del) in windows.items():
+        refs = reference_trials(blocks, right)
+        for vtype in ("INS", "DEL"):
+            eligible = hp > 0
+            if vtype == "DEL":
+                eligible &= possible_del
+            bins = insertion_bins if vtype == "INS" else hp
+            labels = {h: indel_class(vtype, group, h) for h in range(1, 7)}
+            if vtype == "INS":
+                labels.update({h + 7: indel_class(vtype, group, h, True) for h in range(2, 7)})
+            totals = numpy.bincount(bins[eligible], weights=refs[eligible], minlength=14)
+            for i, cls in labels.items():
+                class_counts[cls][1] += int(totals[i])
+            for pos, allele_counts in by_class[group, vtype].items():
+                assert eligible[pos]
+                alt = sum(allele_counts)
+                strongest = max(allele_counts)
+                row = class_counts[labels[bins[pos]]]
+                depth = int(refs[pos]) + alt
+                if strongest >= ESTIMATION_MIN_EXCLUDED and strongest >= ESTIMATION_MAX_VAF * depth:
+                    row[1] -= int(refs[pos])
+                    row[2] += 1
+                else:
+                    row[0] += alt
+                    row[1] += alt
 
 
 def count_read_errors(bam, chr_id, start, end, molecules, locus_index, ref, args, class_counts):
@@ -955,13 +1050,13 @@ def count_read_errors(bam, chr_id, start, end, molecules, locus_index, ref, args
 
     class_counts[class] = [alt, depth, excluded sites]. Alleles seen in at least ESTIMATION_MAX_VAF of the reads at
     their position (and in at least ESTIMATION_MIN_EXCLUDED reads) are likely variants and are left out, with their
-    depth. SNV depth is the number of aligned reads
-    per transcript-strand reference base; indel depth is the number of reads spanning homopolymer run starts of each
-    length (left-aligned indels sit at run starts).
+    depth. SNV trials are aligned bases by transcript strand. Indel trials are clean reference windows or
+    normalized events with the same outer flanks, pooled by event type, length class and full reference run.
     """
     n = ref.end - ref.start
     m_diff = numpy.zeros((2, n + 1), dtype=numpy.int64)  # aligned bases, by gene strand (+, -)
-    span_diff = numpy.zeros(n + 1, dtype=numpy.int64)  # intron-free spans, including deletions
+    windows = calibration_windows(ref, args.max_indel_len)
+    clean_blocks = defaultdict(int)
     snv_counter = KeyCounter()
     indel_counts = defaultdict(int)
     for m, aln in locus_alignments(bam, chr_id, start, end, molecules, locus_index):
@@ -977,13 +1072,22 @@ def count_read_errors(bam, chr_id, start, end, molecules, locus_index, ref, args
                 p = numpy.flatnonzero(r.query_codes[q:q + hi - lo] >= 4) + lo - ref.start
                 numpy.add.at(m_diff[s], p, -1)
                 numpy.add.at(m_diff[s], p + 1, 1)
-        numpy.add.at(span_diff, numpy.asarray(r.span_starts, dtype=numpy.int64) - ref.start, 1)
-        numpy.add.at(span_diff, numpy.asarray(r.span_ends, dtype=numpy.int64) - ref.start, -1)
         snv_counter.add(((r.snv_pos.astype(numpy.int64) - ref.start) * 4 + r.snv_base) * 2 + s)
-        for k in r.indels:
-            indel_counts[k] += 1
+        for lo, hi in zip(r.clean_starts, r.clean_ends):
+            clean_blocks[lo - ref.start, hi - ref.start] += 1
+        for key, (lo, hi) in r.indels.items():
+            if isinstance(key, tuple):
+                pos, seq = key
+                length, vtype = len(seq), "INS"
+            else:
+                pos, code = divmod(key, KEY_SHIFT)
+                length, vtype = code - DEL_BASE + 1, "DEL"
+            group = min(length, 3)
+            offset = pos - ref.start
+            right = windows[group][0][offset]
+            if lo <= pos - 1 and right < hi - ref.start:
+                indel_counts[group, vtype, offset, key] += 1
     m_cov = numpy.cumsum(m_diff, axis=1)[:, :n]
-    span_cov = numpy.cumsum(span_diff)[:n]
     codes = ref.codes.astype(numpy.int64)
     valid = codes < 4
 
@@ -1013,28 +1117,7 @@ def count_read_errors(bam, chr_id, start, end, molecules, locus_index, ref, args
                 c[1] += int(depth_by_base[r_code] - dropped_depth[i])
                 c[2] += int(dropped_sites[i])
 
-    # indels
-    hp_from, hp_start = homopolymer_arrays(ref)
-    depth_by_hp = numpy.bincount(numpy.minimum(hp_start, 6), weights=span_cov, minlength=7)
-    dropped_depth = defaultdict(int)
-    for k, count in indel_counts.items():
-        if isinstance(k, tuple):
-            s0, length, vtype = k[0], len(k[1]), "INS"
-        else:
-            s0, code = divmod(k, KEY_SHIFT)
-            length, vtype = code - DEL_BASE + 1, "DEL"
-        p = s0 - ref.start
-        cls = indel_class(vtype, length, int(hp_from[p]))
-        if count >= ESTIMATION_MAX_VAF * span_cov[p] and count >= ESTIMATION_MIN_EXCLUDED:
-            class_counts[cls][2] += 1
-            dropped_depth[cls] += int(span_cov[p])
-        else:
-            class_counts[cls][0] += count
-    for vtype in ("DEL", "INS"):
-        for length in (1, 2, 3):
-            for hp in range(1, 7):
-                cls = indel_class(vtype, length, hp)
-                class_counts[cls][1] += int(depth_by_hp[hp]) - dropped_depth.get(cls, 0)
+    add_indel_error_counts(ref, windows, clean_blocks, indel_counts, class_counts)
 
 
 def estimate_error_rates(class_counts):

@@ -60,11 +60,25 @@ call_variants.py --read_info SAMPLE.read_info.tsv.gz --umi_groups SAMPLE.UMI_fil
   An all-alt site uses the reference-to-alt rate. The `error_class` column identifies the reference-to-alt class
   and `error_rate` gives the effective rate used in the test.
 - **Error rates** are estimated before calling, on random loci holding `--error_sample_fraction` (5%) of molecules:
-  - they are per-read errors at every covered position, from single-read molecules;
+  - only single-read molecules with an assigned transcript strand enter the error estimate;
+  - each indel trial is one read at one normalized anchor for an insertion or deletion length class.
+    The homopolymer class uses the full reference run containing the first base after the VCF anchor,
+    including anchors inside runs. Insertions at a run start and inside a run use separate rates. A run-expanding
+    single-base insertion normalizes to its run start. A deletion trial requires a possible left-normalized
+    deletion of that class;
+  - the calibration window extends from the left anchor through the right flank of every possible normalized
+    motif in the length class. A read supplies either intact REF across the window or one same-class event with
+    those outer flanks. This counts zero-error anchors and omits unresolved or competing read evidence.
+    The 3+ class pools events of lengths 3 through `--max_indel_len` and counts each eligible read-anchor once.
+    A particular allele can require less flanking sequence to genotype than its entire class requires to calibrate;
+  - if any one indel allele reaches the likely-variant threshold, that entire anchor is removed once from
+    its type and length class, including its ALT observations and intact REF trials;
   - alleles in at least 10% (and at least 3) of the reads at a position are left out as likely variants;
   - a class with fewer than 100 errors takes the rate of its closest pooled parent (e.g. `DEL:3+:hp6+` → `DEL:3+` → `DEL`);
-  - `--error_rates` reuses a table from an earlier run instead;
-  - multi-read molecules need a read majority, so their error rate is lower and the test is conservative.
+  - for reruns, estimate a fresh table for each dataset and platform. Use `--error_rates` only with a compatible
+    calibration method and maximum indel length;
+  - the screen applies these single-read rates to molecule consensus counts. Errors shared by reads from one
+    molecule can persist through consensus.
 - **Why the error test:**
   - Without it, ONT errors (about 0.3–0.4% per specific substitution) give more than 10 alt UMIs from more than 10
     cells at any site deeper than about 3,000 UMIs. On the full 10x simulation that was 4.4M calls for about 6K true SNVs.

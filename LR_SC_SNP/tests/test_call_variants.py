@@ -207,6 +207,89 @@ class CallerTest(unittest.TestCase):
                 self.assertEqual((r["pb_reads_alt"], r["pb_reads_total"]), ("2", "3"))
                 self.assertEqual((r["pb_reads_alt"], r["pb_reads_total"]), (site["alt_umis"], site["depth_umis"]))
 
+    def test_indel_error_opportunities(self):
+        # Independent enumeration of every normalized motif through length four on a tiny reference.
+        # Each read has hand-specified clean blocks and, where applicable, a verified normalized event.
+        from collections import Counter, defaultdict
+        from itertools import product
+
+        ref = "CGTTTTTTACGATATCGAGCTGCAA"
+        genome = ref + "A" * (250 - len(ref))
+        (self.work / "ref.fa").write_text(">chr1\n" + genome + "\n")
+        n = len(ref)
+        evidence = []
+
+        def observe(cigar, query, blocks, event=None):
+            self.group("g", str(len(evidence)), [(0, cigar, query)])
+            evidence.append((blocks, event))
+
+        for _ in range(2):
+            observe(f"{n}M", ref, [(0, n)])
+        observe("6M", ref[:6], [(0, 6)])
+        observe(f"4M2N{n-6}M", ref[:4] + ref[6:], [(0, 4), (6, n)])
+        observe(f"{n}M", ref[:7] + "N" + ref[8:], [(0, 7), (8, n)])
+        for p, inserted in [(5, "A"), (5, "G"), (4, "A"), (4, "A"), (4, "A"),
+                            (4, "C"), (4, "C"), (4, "C"), (11, "GTC")]:
+            observe(f"{p}M{len(inserted)}I{n-p}M", ref[:p] + inserted + ref[p:],
+                    [(0, p), (p, n)], (p, "INS", inserted))
+        observe(f"8M1I{n-8}M", ref[:8] + "T" + ref[8:], [(0, 2), (8, n)], (2, "INS", "T"))
+        observe(f"6M1D{n-7}M", ref[:6] + ref[7:], [(0, 2), (8, n)], (2, "DEL", "T"))
+        sites, _ = self.call("--min_alt_umis", "1", "--min_alt_barcodes", "1", "--max_indel_len", "4", estimate=True)
+        self.assertEqual(sites["chr1:5:T:TA"]["error_class"], "INS:1:interior:hp6+")
+        self.assertEqual(sites["chr1:2:G:GT"]["error_class"], "INS:1:start:hp6+")
+
+        expected = defaultdict(lambda: [0, 0, 0])
+        for p in range(1, n):
+            hp = 1
+            for step in (1, -1):
+                i = p + step
+                while 0 <= i < len(genome) and genome[i] == genome[p]:
+                    hp += 1
+                    i += step
+            for lengths, label in [([1], "1"), ([2], "2"), ([3, 4], "3+")]:
+                right = p
+                for length in lengths:
+                    for bases in product("ACGT", repeat=length):
+                        if p > 1 and bases[-1] == genome[p-1]:
+                            continue
+                        q = p
+                        while q < n and genome[q] == bases[(q-p) % length]:
+                            q += 1
+                        right = max(right, q)
+                for kind in ("DEL", "INS"):
+                    if kind == "DEL" and all(p > 1 and genome[p-1] == genome[p+l-1] for l in lengths):
+                        continue
+                    location = ""
+                    if kind == "INS":
+                        location = ":interior" if genome[p-1] == genome[p] else ":start"
+                    cls = f"{kind}:{label}{location}:hp" + ("6+" if hp >= 6 else str(hp))
+                    intact = 0
+                    events = Counter()
+                    for blocks, event in evidence:
+                        if any(lo <= p-1 and right < hi for lo, hi in blocks):
+                            intact += 1
+                        elif (event and event[:2] == (p, kind) and len(event[2]) in lengths
+                              and blocks[0][0] <= p-1 and right < blocks[-1][1]):
+                            events[event[2]] += 1
+                    alt = sum(events.values())
+                    depth = alt + intact
+                    if events and max(events.values()) >= max(3, depth * 0.1):
+                        expected[cls][2] += 1
+                    else:
+                        expected[cls][0] += alt
+                        expected[cls][1] += depth
+
+        with (self.work / "result.error_rates.tsv").open() as f:
+            measured = {r["#error_class"]: [int(r[k]) for k in ("alt", "depth", "excluded_sites")]
+                        for r in csv.DictReader(f, delimiter="\t") if ":hp" in r["#error_class"]}
+        self.assertEqual(len(measured), 51)
+        for cls in measured.keys() | expected.keys():
+            self.assertEqual(measured[cls], expected[cls], cls)
+        self.assertEqual(expected["INS:1:interior:hp6+"][0::2], [2, 1])
+        self.assertEqual(expected["INS:1:start:hp6+"][0::2], [1, 0])
+        self.assertEqual(expected["DEL:1:hp6+"][0], 1)
+        self.assertEqual(sum(r[0] for k, r in expected.items() if k.startswith("INS:3+")), 1)
+
     def test_reads_cross_representative_loci(self):
         for i in range(10):
             seq = list("A" * 135)
