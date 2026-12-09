@@ -124,11 +124,88 @@ class CallerTest(unittest.TestCase):
         self.assertEqual(g["error_class"], "SNV:T>C")
         self.assertAlmostEqual(float(t["error_rate"]), (2 * 0.004 + 0.015) / 3, places=5)
         indel = sites["chr1:20:A:AC"]
-        self.assertEqual((indel["alt_umis"], indel["depth_umis"], indel["A_umis"]), ("1", "6", "."))
+        self.assertEqual((indel["alt_umis"], indel["depth_umis"], indel["A_umis"]), ("1", "5", "."))  # N at the right indel flank
         self.call(*opts, estimate=True)
         with (self.work / "result.error_rates.tsv").open() as f:
             row = next(r for r in csv.DictReader(f, delimiter="\t") if r["#error_class"] == "SNV:T>C")
         self.assertEqual((row["alt"], row["depth"]), ("1", str(6 * 21 - 1)))
+
+    def test_deletion_requires_the_whole_allele(self):
+        ref = "ATCAGTGTACTAG"
+        (self.work / "ref.fa").write_text(">chr1\n" + ref + "A" * (250 - len(ref)) + "\n")
+        # At CAGT>C, the intact allele window spans the deletion. Reference indel votes
+        # are independent of substitutions elsewhere in that window.
+        alt = (0, "3M3D7M", ref[:3] + ref[6:])
+        other = (0, "4M1D8M", ref[:4] + ref[5:])
+        ambiguous = (0, "13M", ref[:4] + "N" + ref[5:])
+        self.group("gene", "alt", [alt])
+        self.group("gene", "ref", [(0, "13M", ref[:4] + "T" + ref[5:])])
+        self.group("gene", "other", [other])
+        self.group("gene", "majority_other", [other, other, alt])
+        self.group("gene", "tie", [other, alt])
+        self.group("gene", "uncertain", [alt, ambiguous])
+        self.group("gene", "skip", [alt, (0, "3M3N7M", ref[:3] + ref[6:])])
+        self.group("gene", "clip", [(4, "3S9M", "AAA" + ref[4:])])
+        sites, bc = self.call("--min_alt_umis", "1", "--min_alt_barcodes", "1")
+        vid = "chr1:3:CAGT:C"
+        r = sites[vid]
+        self.assertEqual([r[k] for k in ("alt_umis", "depth_umis", "competing_umis", "ambiguous_umis",
+                                         "no_call_umis")], ["2", "3", "2", "2", "4"])
+        self.assertEqual({b: counts for (v, b), counts in bc.items() if v == vid},
+                         {"alt": (1, 1), "skip": (1, 1), "ref": (0, 1)})
+
+    def test_repeat_and_competing_insertions(self):
+        ref = "GTCAAAGTC"
+        (self.work / "ref.fa").write_text(">chr1\n" + ref + "A" * 241 + "\n")
+        self.group("g", "left", [(0, "3M1I6M", ref[:3] + "A" + ref[3:])])
+        self.group("g", "right", [(0, "6M1I3M", ref[:6] + "A" + ref[6:])])
+        self.group("g", "other", [(0, "3M1I6M", ref[:3] + "G" + ref[3:])])
+        self.group("g", "long", [(0, "3M12I6M", ref[:3] + "G" * 12 + ref[3:])])
+        self.group("g", "ambiguous", [(0, "3M1I6M", ref[:3] + "N" + ref[3:])])
+        self.group("g", "partial", [(0, "5M3S", ref[:5] + "AAA")])
+        self.group("g", "intact", [(0, "3=1X5=", ref[:3] + "T" + ref[4:])])
+        sites, bc = self.call("--min_alt_umis", "1", "--min_alt_barcodes", "1")
+        vid = "chr1:3:C:CA"
+        self.assertEqual([sites[vid][k] for k in ("alt_umis", "depth_umis", "competing_umis", "ambiguous_umis")],
+                         ["2", "3", "2", "2"])
+        self.assertEqual({b: counts for (v, b), counts in bc.items() if v == vid},
+                         {"left": (1, 1), "right": (1, 1), "intact": (0, 1)})
+
+        # Relative to C>CG, the A insertion is competing wherever the aligner placed it in the A run.
+        other = sites["chr1:3:C:CG"]
+        self.assertEqual((other["alt_umis"], other["depth_umis"], other["competing_umis"]), ("1", "3", "3"))
+        self.assertNotIn(("chr1:3:C:CG", "right"), bc)
+
+    def test_rescue_uses_the_same_allele(self):
+        ref = "GTCAAAGTC"
+        (self.work / "ref.fa").write_text(">chr1\n" + ref + "A" * 241 + "\n")
+        target = "chr1:3:C:CA"
+        deletion = "chr1:3:CA:C"
+        reads = [("3M1I6M", ref[:3] + "A" + ref[3:]), ("6M1I3M", ref[:6] + "A" + ref[6:]),
+                 ("3M1I6M", ref[:3] + "G" + ref[3:]), ("4M1I5M", ref[:4] + "T" + ref[4:]),
+                 ("5M", ref[:5]), ("9M", ref), ("3M1D5M", ref[:3] + ref[4:]),
+                 ("5M1D3M", ref[:5] + ref[6:])]
+        for i, (cigar, seq) in enumerate(reads):
+            self.group("g", str(i), [(0, cigar, seq)])
+        sites, _ = self.call("--min_alt_umis", "1", "--min_alt_barcodes", "1")
+        with pysam.AlignmentFile(str(self.work / "reads.bam"), "wb", header=self.header) as bam:
+            for read in self.alignments:
+                bam.write(read)
+        pysam.index(str(self.work / "reads.bam"))
+        (self.work / "pb.tsv").write_text("variant_id\tvaf\n")
+        fields = ["variant_id", "gene", "vaf", "alt_umis", "tests", "sample", "unreliable"]
+        with (self.work / "passers.tsv").open("w") as out:
+            writer = csv.writer(out, delimiter="\t")
+            writer.writerow(fields)
+            for vid in (target, deletion):
+                writer.writerow([vid, "g", ".5", "2", "full.region", "V1_ONT", "."])
+        subprocess.run([sys.executable, str(CALLER.with_name("pb_support.py")), "--bam", "reads.bam",
+                        "--reference", "ref.fa", "--pb_sites", "pb.tsv"], cwd=self.work, check=True)
+        with (self.work / "pb_support.tsv").open() as f:
+            for r in csv.DictReader(f, delimiter="\t"):
+                site = sites[r["variant_id"]]
+                self.assertEqual((r["pb_reads_alt"], r["pb_reads_total"]), ("2", "3"))
+                self.assertEqual((r["pb_reads_alt"], r["pb_reads_total"]), (site["alt_umis"], site["depth_umis"]))
 
     def test_reads_cross_representative_loci(self):
         for i in range(10):

@@ -45,7 +45,11 @@ call_variants.py --read_info SAMPLE.read_info.tsv.gz --umi_groups SAMPLE.UMI_fil
 - **One UMI is one piece of evidence.** A SNV molecule votes for the A, C, G or T present in strictly more than
   `--consensus` (default 0.5) of its covering reads. Every allele at the position uses the same denominator,
   including consensus bases below the discovery cutoff. Ties, ambiguous calls and deletions are excluded from SNV
-  depth. Reads skipping the position in an intron supply no vote. Indel depth counts alt and ref consensus molecules.
+  depth. Reads skipping the position in an intron supply no vote. For an indel, ALT requires the exact normalized
+  event, REF requires continuous alignment across the allele, and both require observable A/C/G/T flanks outside
+  all equivalent repeat placements. Substitutions can coexist with either indel state. A resolved overlapping
+  indel (including one longer than the discovery limit) votes as competing. Unresolved observations within
+  coverage count toward the consensus threshold. Indel VAF is ALT / (ALT + REF).
 - **Reporting:** a variant is reported when all of these hold:
   - at least `--min_alt_umis` (10) alt molecules, from at least `--min_alt_barcodes` (10) barcodes;
   - VAF at least `--min_vaf` (0.005);
@@ -92,7 +96,9 @@ call_variants.py --read_info SAMPLE.read_info.tsv.gz --umi_groups SAMPLE.UMI_fil
     - `unreliable`;
     - genomic `A_umis`, `C_umis`, `G_umis`, `T_umis` (sum to SNV depth) and `deletion_umis` (the subset of SNV
       no-calls with a consensus deletion at that base). `ambiguous_umis` counts the remaining SNV no-calls,
-      including ties and ambiguous query bases. These six columns contain `.` on indel rows.
+      including ties and ambiguous query bases. On indel rows, `competing_umis` counts molecules voting for
+      competing events, and `ambiguous_umis` counts unresolved molecules and ties. Together they sum to
+      `no_call_umis`. The four base counts and `deletion_umis` apply only to SNVs.
   - **`PREFIX.barcode_counts.tsv.gz`:** variant, barcode, alt UMIs and depth UMIs, for every barcode with depth > 0.
   - **`PREFIX.error_rates.tsv`:** per class: errors, depth, excluded sites and rate, with pooled rates per type and length.
 - **Algorithm.** Before forming loci, the caller scans each indexed BAM on chromosomes with retained molecules.

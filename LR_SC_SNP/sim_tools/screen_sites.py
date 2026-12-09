@@ -292,9 +292,8 @@ def worker_init():
 
 def screen(i):
     s = sites[i]
-    cand = cv.Candidates([s["key"]])
-    p = int(cand.pos[0])
-    cs, ce = int(cand.cover_start[0]), int(cand.cover_end[0])
+    p = s["pos"] - int(s["type"] == "SNV")
+    cs, ce = (p, p + 1) if s["type"] == "SNV" else (p - 1, p + len(s["ref"]))
     tpls = alt_tpl.get(s["truth_id"], set())
     alns, n_sec, n_supp = [], 0, 0
     for aln in BAM.fetch(s["chrom"], cs, ce):
@@ -317,6 +316,7 @@ def screen(i):
     lo = min(a.reference_start for a in alns)
     hi = max(a.reference_end for a in alns)
     ref = cv.Reference(FASTA, s["chrom"], lo - 1000, hi + 1000)
+    cand = cv.Candidates([s["key"]], ref)
     reads = []
     for aln in alns:
         r = cv.parse_alignment(aln, ref, 10)
@@ -458,7 +458,7 @@ for i, (reads, n_sec, n_supp, capped) in results.items():
     consensus = {}
     for rep, votes in mol.items():
         status, support = votes.most_common(1)[0]
-        if support > 0.5 * sum(votes.values()) and status not in (cv.ST_OTHER, cv.ST_DELETION):
+        if support > 0.5 * sum(votes.values()) and status not in (cv.ST_OTHER, cv.ST_DELETION, cv.ST_COMPETING):
             consensus[rep] = status
     alt_m = [rep for rep, status in consensus.items() if status == alt_status]
     s["est_alt_umis"], s["est_depth_umis"] = len(alt_m), len(consensus)

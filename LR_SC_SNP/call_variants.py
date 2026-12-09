@@ -86,7 +86,8 @@ DEL_BASE = 4
 # Indels use ALT/REF. SNVs retain the actual base, including alleles below the candidate threshold.
 ST_NONE, ST_ALT, ST_REF, ST_OTHER = 0, 1, 2, 3
 ST_DELETION = 4
-ST_BASE = 5  # A, C, G and T are ST_BASE + 0..3
+ST_COMPETING = 5
+ST_BASE = 6  # A, C, G and T are ST_BASE + 0..3
 
 # compress accumulated (candidate, barcode) observations when the buffer grows above this size
 ACCUMULATOR_BUFFER = 20000000
@@ -294,11 +295,13 @@ def make_jobs(chr_files, group_files, gene_spans, bam, tmp_dir, threads):
 class ReadAlignment:
     """Aligned blocks, intron-free spans and variant events of one alignment."""
     __slots__ = ("start", "end", "m_starts", "m_ends", "q_starts", "query_codes",
-                 "span_starts", "span_ends", "snv_pos", "snv_base", "indels", "indel_pos")
+                 "span_starts", "span_ends", "snv_pos", "snv_base", "indels",
+                 "clean_starts", "clean_ends", "resolved_starts", "resolved_ends", "ref")
 
 
 class Reference:
     def __init__(self, fasta, chr_id, start, end):
+        self.indel_windows = {}
         self.start = max(0, start)
         self.seq = fasta.fetch(chr_id, self.start, end).upper()
         self.end = self.start + len(self.seq)
@@ -321,9 +324,91 @@ def left_align_insertion(ref, s0, seq, min_start):
     return s0, seq
 
 
+def indel_flanks(ref, pos, allele):
+    """Outer reference flank coordinates, half-open, for every equivalent placement of a normalized indel.
+    The allele is the inserted sequence or the deleted length (including events above the discovery limit).
+    """
+    key = pos, allele
+    if key not in ref.indel_windows:
+        if isinstance(allele, str):
+            right = pos
+            while right < ref.end and ref.base(right) == allele[(right - pos) % len(allele)]:
+                right += 1
+        else:
+            right = pos + allele
+            while right < ref.end and ref.base(right) in BASES and ref.base(right) == ref.base(right - allele):
+                right += 1
+        ref.indel_windows[key] = (pos - 1, right + 1)
+    return ref.indel_windows[key]
+
+
+def indel_window(key, ref):
+    if isinstance(key, tuple):
+        return indel_flanks(ref, *key)
+    pos, code = divmod(key, KEY_SHIFT)
+    return indel_flanks(ref, pos, code - DEL_BASE + 1)
+
+
+def finish_indel_evidence(r, events, ref, max_indel_len):
+    """Resolve CIGAR events and remove their equivalent repeat placements from intact reference evidence."""
+    r.indels = {}
+    if not events:
+        r.resolved_starts, r.resolved_ends = r.clean_starts, r.clean_ends
+        return
+    left_blocks = {hi: i for i, hi in enumerate(r.clean_ends)}
+    right_blocks = {lo: i for i, lo in enumerate(r.clean_starts)}
+    clean_starts, clean_ends = r.clean_starts.copy(), r.clean_ends.copy()
+    bridges = set()
+    observed = []
+    for pos, end, seq, qpos in events:
+        if pos not in left_blocks or end not in right_blocks:
+            continue
+        if seq is not None:
+            if any(b not in BASES for b in seq):
+                continue
+            length = len(seq)
+            canonical, allele = left_align_insertion(ref, pos, seq, ref.start)
+            key = canonical, allele
+        else:
+            length = end - pos
+            if any(b not in BASES for b in ref.seq[pos-ref.start:end-ref.start]):
+                continue
+            canonical = left_align_deletion(ref, pos, length, ref.start)
+            allele = length
+            key = canonical * KEY_SHIFT + DEL_BASE + length - 1
+        left, right = indel_flanks(ref, canonical, allele)
+        i, j = left_blocks[pos], right_blocks[end]
+        # A repeat-shifted competitor can have its raw CIGAR gap outside a different candidate's window.
+        clean_ends[i] = min(clean_ends[i], canonical)
+        clean_starts[j] = max(clean_starts[j], right - 1)
+        if canonical < pos and r.clean_starts[i] <= left:
+            shifted = r.query_codes[qpos - (pos - canonical):qpos]
+            if not numpy.array_equal(shifted, ref.codes[canonical-ref.start:pos-ref.start]):
+                continue
+        bridges.add((pos, end))
+        if length <= max_indel_len:
+            observed.append((key, left, right, i, j))
+    for key, left, right, i, j in observed:
+        # The outer bounds also reflect neighboring events, in all of their equivalent placements.
+        if clean_starts[i] <= left and right <= clean_ends[j]:
+            r.indels[key] = (clean_starts[i], clean_ends[j])
+    starts, ends = [], []
+    for lo, hi in zip(r.clean_starts, r.clean_ends):
+        if ends and (ends[-1], lo) in bridges:
+            ends[-1] = hi
+        else:
+            starts.append(lo)
+            ends.append(hi)
+    r.resolved_starts, r.resolved_ends = starts, ends
+    intact = [(lo, hi) for lo, hi in zip(clean_starts, clean_ends) if lo < hi]
+    r.clean_starts = [lo for lo, hi in intact]
+    r.clean_ends = [hi for lo, hi in intact]
+
+
 def parse_alignment(aln, ref, max_indel_len):
     """Extract mismatches and short indels; indels next to introns, clips or alignment ends are ignored."""
     r = ReadAlignment()
+    r.ref = ref
     ops = aln.cigartuples
     query = aln.query_sequence
     query_bytes = numpy.frombuffer(query.encode(), dtype=numpy.uint8)
@@ -333,7 +418,8 @@ def parse_alignment(aln, ref, max_indel_len):
     span_start = rpos
     m_starts, m_ends, span_starts, span_ends = [], [], [], []
     snv_pos, snv_base, q_starts = [], [], []
-    indels, indel_pos = set(), set()
+    events = []
+    r.clean_starts, r.clean_ends = [], []
     last = len(ops) - 1
     for i, (op, length) in enumerate(ops):
         if op in ALIGNED_OPS:
@@ -347,25 +433,36 @@ def parse_alignment(aln, ref, max_indel_len):
             if len(mism):
                 snv_pos.append(mism + rpos)
                 snv_base.append(q[mism])
+            # Clean blocks retain substitutions but split at every indel, intron and ambiguous base.
+            bad = numpy.flatnonzero((q >= 4) | (rc >= 4))
+            begin = rpos
+            if (i and ops[i - 1][0] in ALIGNED_OPS and r.clean_ends and r.clean_ends[-1] == begin
+                    and (not len(bad) or bad[0] != 0)):
+                begin = r.clean_starts.pop()
+                r.clean_ends.pop()
+            for offset in bad:
+                stop = int(offset) + rpos
+                if begin < stop:
+                    r.clean_starts.append(begin)
+                    r.clean_ends.append(stop)
+                begin = stop + 1
+            if begin < rpos + length:
+                r.clean_starts.append(begin)
+                r.clean_ends.append(rpos + length)
             m_starts.append(rpos)
             m_ends.append(rpos + length)
             q_starts.append(qpos)
             rpos += length
             qpos += length
         elif op == OP_I or op == OP_D:
-            internal = 0 < i < last and ops[i - 1][0] not in EDGE_OPS and ops[i + 1][0] not in EDGE_OPS
+            internal = 0 < i < last and ops[i - 1][0] in ALIGNED_OPS and ops[i + 1][0] in ALIGNED_OPS
             if op == OP_I:
-                if internal and length <= max_indel_len:
-                    s0, seq = left_align_insertion(ref, rpos, query[qpos:qpos + length].upper(), span_start)
-                    if "N" not in seq:
-                        indels.add((s0, seq))
-                        indel_pos.add(s0)
+                if internal:
+                    events.append((rpos, rpos, query[qpos:qpos + length].upper(), qpos))
                 qpos += length
             else:
-                if internal and length <= max_indel_len:
-                    s0 = left_align_deletion(ref, rpos, length, span_start)
-                    indels.add(s0 * KEY_SHIFT + DEL_BASE + length - 1)
-                    indel_pos.add(s0)
+                if internal:
+                    events.append((rpos, rpos + length, None, qpos))
                 rpos += length
         elif op == OP_N:
             span_starts.append(span_start)
@@ -386,7 +483,7 @@ def parse_alignment(aln, ref, max_indel_len):
     else:
         r.snv_pos = numpy.zeros(0, dtype=numpy.int64)
         r.snv_base = numpy.zeros(0, dtype=numpy.uint8)
-    r.indels, r.indel_pos = indels, indel_pos
+    finish_indel_evidence(r, events, ref, max_indel_len)
     return r
 
 
@@ -531,7 +628,7 @@ def finish_pending_count(state, counter, ins_counts):
 
 class Candidates:
     """Candidate alleles of a locus, sorted by position."""
-    def __init__(self, keys):
+    def __init__(self, keys, ref=None):
         def position(k):
             return k[0] if isinstance(k, tuple) else k // KEY_SHIFT
         self.keys = sorted(keys, key=lambda k: (position(k), str(k)))
@@ -550,7 +647,11 @@ class Candidates:
             length = (k % KEY_SHIFT - DEL_BASE + 1) if not isinstance(k, tuple) else 0
             self.cover_start[i] = self.pos[i] - 1
             self.cover_end[i] = self.pos[i] + length + 1
-        self.max_cover = int((self.cover_end - self.pos).max()) if len(self.keys) else 0
+        self.resolve_end = None
+        if ref is not None:
+            self.resolve_end = self.cover_end.copy()
+            for i in self.indel_idx:
+                _, self.resolve_end[i] = indel_window(self.keys[i], ref)
 
 
 def in_blocks(starts, ends, p, p_end=None):
@@ -591,17 +692,15 @@ def read_statuses(r, cand):
 
     indel = ~snv
     if indel.any():
-        # an indel candidate is covered if its window lies in one intron-free span; then it is alt if the read has
-        # this indel, other if the read has another indel at the position, ref if both window ends are aligned
-        start, end = cand.cover_start[lo:hi][indel], cand.cover_end[lo:hi][indel]
-        st = numpy.where(in_blocks(m_starts, m_ends, start) & in_blocks(m_starts, m_ends, end - 1),
-                         ST_REF, ST_OTHER).astype(numpy.int8)
-        if r.indel_pos:
-            read_pos = numpy.sort(numpy.fromiter(r.indel_pos, dtype=numpy.int64, count=len(r.indel_pos)))
-            p = pos[indel]
-            j = numpy.minimum(numpy.searchsorted(read_pos, p), len(read_pos) - 1)
-            st[read_pos[j] == p] = ST_OTHER
-        st[~in_blocks(s_starts, s_ends, start, end)] = ST_NONE
+        start = cand.cover_start[lo:hi][indel]
+        if cand.resolve_end is None:
+            end = numpy.array([indel_window(cand.keys[c], r.ref)[1] for c in idx[indel]])
+        else:
+            end = cand.resolve_end[lo:hi][indel]
+        resolved = in_blocks(r.resolved_starts, numpy.asarray(r.resolved_ends), start, end)
+        intact = in_blocks(r.clean_starts, numpy.asarray(r.clean_ends), start, end)
+        st = numpy.where(intact, ST_REF, numpy.where(resolved, ST_COMPETING, ST_OTHER))
+        st[~in_blocks(s_starts, s_ends, start, cand.cover_end[lo:hi][indel])] = ST_NONE
         status[indel] = st
         for key in r.indels:
             c = cand.index.get(key)
@@ -621,6 +720,7 @@ class SiteAccumulator:
         self.alt = numpy.zeros(n_candidates, dtype=numpy.int64)
         self.depth = numpy.zeros(n_candidates, dtype=numpy.int64)
         self.base_counts = numpy.zeros((n_candidates, 4), dtype=numpy.int64)
+        self.competing = numpy.zeros(n_candidates, dtype=numpy.int64)
         self.deletions = numpy.zeros(n_candidates, dtype=numpy.int64)
         self.no_call = numpy.zeros(n_candidates, dtype=numpy.int64)
         self.alt_counter = KeyCounter()
@@ -635,6 +735,7 @@ class SiteAccumulator:
         bases = mol_status >= ST_BASE
         callable_idx = bases | (mol_status == ST_ALT) | (mol_status == ST_REF)
         self.base_counts[cand_idx[bases], mol_status[bases] - ST_BASE] += 1
+        self.competing[cand_idx[mol_status == ST_COMPETING]] += 1
         self.deletions[cand_idx[mol_status == ST_DELETION]] += 1
         self.alt[cand_idx[alt]] += 1
         self.depth[cand_idx[callable_idx]] += 1
@@ -1040,9 +1141,9 @@ def report_sites(chr_id, sites, acc, molecules, ref, args, sites_out, barcodes_o
         counts = [int(x[c]) for x in (acc.alt_reads, acc.alt_reads_near_end, acc.alt_plus, acc.alt_minus)]
         end_fraction, editing, unreliable = unreliable_reasons(
             counts, near_homopolymer(ref, pos, ref_bases, vtype, args), ref_bases, alt_bases, vtype, tx_change, args)
-        base_columns = ["."] * 6
+        base_columns = ["."] * 5 + [acc.no_call[c] - acc.competing[c], acc.competing[c]]
         if vtype == "SNV":
-            base_columns = acc.base_counts[c].tolist() + [acc.deletions[c], acc.no_call[c] - acc.deletions[c]]
+            base_columns = acc.base_counts[c].tolist() + [acc.deletions[c], acc.no_call[c] - acc.deletions[c], "."]
         sites_out.write("\t".join(map(str, [
             chr_id, pos, variant_id, ref_bases, alt_bases, vtype, gene_id, ",".join(sorted(gene_counts)), strand,
             tx_change, editing, hp, alt_umis, depth, int(acc.no_call[c]), "%.4f" % (alt_umis / depth),
@@ -1085,13 +1186,13 @@ def process_job(job):
             stats["candidates"] += len(candidates)
             if not candidates:
                 continue
-            cand = Candidates(candidates)
+            cand = Candidates(candidates, ref)
             acc, alt_genes = genotype_candidates(bam, chr_id, start, end, molecules, locus_index, ref, cand, args)
             sites = select_sites(cand, acc, alt_genes, molecules, ref, strands.get(locus_index, "."), args, stats)
             if not sites:
                 continue
             # pass 3: depth per barcode, alt read positions and alt molecule strands for the selected sites only
-            site_cand = Candidates([key for key, _, _, _ in sites])
+            site_cand = Candidates([key for key, _, _, _ in sites], ref)
             assert site_cand.keys == [key for key, _, _, _ in sites]
             acc, _ = genotype_candidates(bam, chr_id, start, end, molecules, locus_index, ref, site_cand, args,
                                          report=True)
@@ -1105,7 +1206,7 @@ def process_job(job):
 SITES_HEADER = ["#chrom", "pos", "variant_id", "ref", "alt", "type", "gene_id", "alt_genes", "gene_strand",
                 "tx_change", "editing_like", "homopolymer_len", "alt_umis", "depth_umis", "no_call_umis", "vaf",
                 "alt_barcodes", "covered_barcodes", "error_class", "error_rate", "error_pvalue", "alt_end_fraction",
-                "unreliable", "A_umis", "C_umis", "G_umis", "T_umis", "deletion_umis", "ambiguous_umis"]
+                "unreliable", "A_umis", "C_umis", "G_umis", "T_umis", "deletion_umis", "ambiguous_umis", "competing_umis"]
 
 
 def write_outputs(jobs, args):
@@ -1195,7 +1296,10 @@ def parse_args():
     parser.add_argument("--gene_assignment_types", default=SINGLE_GENE_TYPES,
                         help="read_info gene_assignment_type values to keep [%(default)s]")
     parser.add_argument("--keep_tmp", action="store_true", help="keep temporary files")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not 0 <= args.max_indel_len <= KEY_SHIFT - DEL_BASE:
+        parser.error("--max_indel_len must be between 0 and %d" % (KEY_SHIFT - DEL_BASE))
+    return args
 
 
 def main():
