@@ -163,9 +163,11 @@ call_variants.py --read_info SAMPLE.read_info.tsv.gz --umi_groups SAMPLE.UMI_fil
   - The test is run once over all barcodes with a region, and once within each cell type: the type's barcodes in the
     region against the type's barcodes elsewhere. The within-type test keeps a region from standing out only because
     of its cell-type mix.
-  - Only variants that pass over all cells are tested within types (hierarchical testing). Testing every variant
-    within types gave up to 11M tests per Stereo-seq sample, too many for BH to pass consistent but moderate signals.
-  - BH correction runs separately over the all-cells tests and over the within-type tests.
+  - Each comparison needs at least `--min_depth` callable UMIs (default 1) on both sides within the same group.
+    The input sites, optional overlap restriction, requested types and coverage define eligibility before testing.
+  - BH runs separately across all eligible variant × region comparisons and all eligible variant × type × region
+    comparisons. Within-type tests run regardless of the all-cell result. `family` identifies the adjustment in
+    the detail table. A union of hits across families or separate full/overlap runs is exploratory.
   - Outputs: `PREFIX.region_tests.tsv`, `PREFIX.region_sites.tsv` (best region, significant regions) and
     `PREFIX.region_type_sites.tsv` (the same, written as `type:region`).
 - **`spatial_filter.py`:** `--sites --barcode_counts --barcode_to_cell map.tsv (--cell_coords | --barcode_coords) -o PREFIX`.
