@@ -138,11 +138,25 @@ call_variants.py --read_info SAMPLE.read_info.tsv.gz --umi_groups SAMPLE.UMI_fil
   - Requiring both calls removes platform-specific sequencing errors and 25–45x of the ONT tests. On the first
     Stereo-seq run, this recovered 3–13 more region passers per ONT sample.
 - **`celltype_filter.py`:** `--sites --barcode_counts --cell_types barcode_types.tsv -o PREFIX`.
-  - For each variant and type: a one-sided Fisher's exact test of alt vs other callable UMIs in the type against all other typed
-    barcodes. BH correction is across all variant × type tests.
-  - Outputs: `PREFIX.celltype_tests.tsv` and `PREFIX.celltype_sites.tsv` (best type and the significant types).
-  - A variant whose typed UMIs all fall in one type cannot be tested. The sites table then gives that type and its
-    counts, with `.` statistics and pass 0.
+  - The pooled discovery test compares alternate versus other callable UMIs in the type and all other typed
+    units combined (one-sided Fisher). BH covers all eligible variant × type tests. `celltype_tests.tsv` and
+    `celltype_sites.tsv` retain the test and best-type results. Sites with depth in only one type retain its counts.
+  - Supply `--barcode_to_cell` to group constituent barcodes into cells or bins and define the analysis mask.
+    Without a map, each barcode is a unit. Set `--unit_label` to describe the measurement (human Visium HD uses
+    RCTD-labelled 8 µm bins). The sites table separates unmapped molecules from mapped, untyped molecules.
+  - `PREFIX.celltype_evidence.tsv.gz` gives counts for every input variant and annotated type, including zero coverage,
+    covered and alt-positive units, and the largest single unit's shares of alternate and total molecules.
+    For the best type, `min_comparator_depth` includes zeros and `max_comparator_vaf` uses covered comparators.
+    A pooled hit establishes enrichment versus pooled rest. For the report's descriptive restriction label, every
+    other annotated type needs at least 20 callable molecules and at most 5% observed alternate fraction.
+  - `PREFIX.celltype_models.tsv` describes each pooled BH hit. A per-unit beta-binomial mean/variance model estimates a
+    common within-unit correlation by moments across the target and pooled rest. Units with higher depth receive
+    less additional weight as the estimated correlation increases. The table gives both fitted fractions and their
+    difference. Each group needs at least two covered units. If dispersion is unidentified, the table flags it.
+  - Supply `--unit_blocks` (unit and block ID) or `--cell_coords` (unit, x, y). Coordinates split the tissue at the
+    median of each axis, computed once across the coordinate table. The model is refit after omitting each occupied
+    block. Output gives the number of estimable omissions, their minimum and maximum differences, and whether all
+    blocks could be checked. These are descriptive sensitivity checks within a section. Only pooled BH sets `pass`.
 - **`region_filter.py`:** `--sites --barcode_counts --barcode_regions TSV [--region_column N] [--cell_types TSV --types A,B] -o PREFIX`.
   - The same one-sided Fisher test as the cell-type filter, for pre-defined tissue regions: each region against all
     other regions. UMIs are pooled over the region, so it has more power than Moran's I.
