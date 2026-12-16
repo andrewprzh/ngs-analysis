@@ -92,6 +92,12 @@ def draw_maps(depth, minor, neighbors, indegree, observed, budget, stop_count, r
     return budget, extreme
 
 
+def futility_count(budget, fdr, candidates, eligible):
+    # Maximal possible BH rejection rank is the number entering permutations.
+    # ceil(...) is conservative even at an exactly attainable boundary.
+    return math.ceil((budget + 1) * fdr * candidates / max(eligible, 1))
+
+
 def check(index):
     a = ARCHIVE
     v = int(a["checked"][index])
@@ -170,9 +176,7 @@ def run():
         raise RuntimeError("Input signature changed after spatial screening")
     spatial.COORDS = a["coords"]
     m, candidates = len(a["eligible"]), len(a["checked"])
-    # Maximal possible BH rejection rank is the number entering permutations.
-    # ceil(...) is conservative even at an exactly attainable boundary.
-    STOP_COUNT = math.ceil((BUDGET + 1) * FDR * candidates / max(m,1))
+    STOP_COUNT = futility_count(BUDGET, FDR, candidates, m)
     signature = json.dumps([a["input_signature"].item(),BUDGET,SEED,FDR,K,
                             hashlib.sha256(Path(__file__).read_bytes()).hexdigest()])
     with sqlite3.connect(DEST/"permutations.sqlite") as db:
