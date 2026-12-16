@@ -9,17 +9,11 @@
 
 Barcodes (spots / bins) are aggregated to cells with --barcode_to_cell: alt and depth UMIs are summed per cell, and
 every cell covering a variant gets the value alt / depth; cells that do not cover it are left out.
-A variant is tested when it passes the filters of Spl-IsoFind (SplIsoFind.sv.moransI_sparse): at least --mincells
-covering cells, values that vary and, when cells lie on both sides of 0.5 (alt fraction > 0.5 or <= 0.5), at least
---mincellspergroup cells and a fraction --imb on each side. Spl-IsoFind parameters that are not given keep the
-package defaults.
-
-Moran's I is computed by esda over Spl-IsoFind's k-nearest-neighbour graph of the covering cells, with an analytic
-one-sided p-value: the z-score of I under randomisation (values shuffled over the cells), so there is no
-permutation floor. P-values are Benjamini-Hochberg adjusted over the tested variants. Variants passing --fdr are
-checked by Spl-IsoFind with --check_perm permutations: their permutation p-values replace the analytic ones, BH is
-recomputed, and a variant passes when it was checked and its final q-value is below --fdr.
-With --restrict_to only the variants also called in another call set are tested.
+Eligibility depends on the number of covered cells in the supplied tissue coordinates. Moran's I measures
+positive spatial autocorrelation on a directed binary k-nearest-neighbour graph. The analytic p and q are a
+computational screen. For the final test, reallocate the observed alternate UMIs without replacement among
+the fixed callable depths of the same cells. BH uses every coverage-eligible variant (within --restrict_to
+if given), with p = 1 for screened-out or failed tests. The output includes test status and graph edge lengths.
 
 Cell coordinates come from --cell_coords (cell, x, y) or are the mean of barcode coordinates (--barcode_coords).
 The barcode lines of each variant must be consecutive in --barcode_counts, as call_variants.py writes them.
@@ -29,7 +23,6 @@ Run in an environment with SplIsoFind (pip install SplIsoFind).
 """
 
 import argparse
-import inspect
 import sys
 from collections import defaultdict
 from multiprocessing import Pool
@@ -37,18 +30,13 @@ from multiprocessing import Pool
 import esda
 import numpy
 import pandas
-from scipy.sparse import csc_matrix
+from libpysal.weights import WSP
+from scipy.sparse import csc_matrix, csr_matrix
 from scipy.stats import norm
-
-import SplIsoFind
-from SplIsoFind.spatially_variable import _calculate_weight_matrix_sklearn
+from sklearn.neighbors import NearestNeighbors
 
 from celltype_filter import add_restrict_argument, benjamini_hochberg, load_variant_ids, open_text
 
-# Spl-IsoFind draws a (notebook) progress bar for every call, one variant per call here
-SplIsoFind.spatially_variable.tqdm = lambda iterable, **kwargs: iterable
-
-SPLISOFIND_PARAMS = ["k", "mincells", "mincellspergroup", "imb"]
 CHUNK_LINES = 5000000
 
 # cell coordinates as Spl-IsoFind labels and as an array, set before the worker pool forks
@@ -58,64 +46,73 @@ COORDS = None
 
 def load_two_columns(fname):
     result = {}
-    for line in open_text(fname):
-        if line.startswith("#"):
-            continue
-        v = line.rstrip("\n").split("\t")
-        if len(v) >= 2:
-            result[v[0]] = v[1]
+    with open_text(fname) as source:
+        for line in source:
+            if line.startswith("#"):
+                continue
+            v = line.rstrip("\n").split("\t")
+            if len(v) >= 2:
+                result[v[0]] = v[1]
     return result
 
 
 def load_coords(fname):
     coords = {}
-    for line in open_text(fname):
-        if line.startswith("#"):
-            continue
-        v = line.rstrip("\n").split("\t")
-        if len(v) >= 3:
-            coords[v[0]] = (float(v[1]), float(v[2]))
+    with open_text(fname) as source:
+        for line in source:
+            if line.startswith("#"):
+                continue
+            v = line.rstrip("\n").split("\t")
+            if len(v) >= 3:
+                coords[v[0]] = (float(v[1]), float(v[2]))
     return coords
 
 
-def cell_coordinates(args, barcode_to_cell):
+def spatial_coordinates(args, barcode_to_cell):
     if args.cell_coords:
-        return load_coords(args.cell_coords)
+        return load_coords(args.cell_coords), barcode_to_cell
     sums = defaultdict(lambda: [0.0, 0.0, 0])
-    for line in open_text(args.barcode_coords):
-        if line.startswith("#"):
-            continue
-        v = line.rstrip("\n").split("\t")
-        cell = barcode_to_cell.get(v[0])
-        if cell is None:
-            continue
-        s = sums[cell]
-        s[0] += float(v[1])
-        s[1] += float(v[2])
-        s[2] += 1
-    return {cell: (x / n, y / n) for cell, (x, y, n) in sums.items()}
+    mapped_barcodes = {}
+    with open_text(args.barcode_coords) as source:
+        for line in source:
+            if line.startswith("#"):
+                continue
+            v = line.rstrip("\n").split("\t")
+            cell = barcode_to_cell.get(v[0])
+            if cell is None:
+                continue
+            mapped_barcodes[v[0]] = cell
+            s = sums[cell]
+            s[0] += float(v[1])
+            s[1] += float(v[2])
+            s[2] += 1
+    return {cell: (x / n, y / n) for cell, (x, y, n) in sums.items()}, mapped_barcodes
 
 
 class CellValues:
-    """Per-variant cell values from barcode counts, kept only for the variants passing Spl-IsoFind's filters."""
-    def __init__(self, tested, params):
+    """Per-variant cell values from barcode counts, kept only for coverage-eligible variants."""
+    def __init__(self, tested, min_cells):
         self.tested = tested  # bool per variant of the sites file
-        self.params = params
+        self.min_cells = min_cells
         self.covered = numpy.zeros(len(tested), dtype=numpy.int64)
         self.alt_cells = numpy.zeros(len(tested), dtype=numpy.int64)
         self.seen = numpy.zeros(len(tested), dtype=bool)
-        self.eligible = {}  # variant -> (cell indices, values)
+        self.eligible = {}  # variant -> (cell indices, alternate counts, callable depths)
         self.unmapped_umis = 0
 
     def add(self, v, c, alt, depth):
         """Variant, cell (-1: none), alt and depth per barcode line, holding every line of each variant in v."""
+        if not len(v):
+            return
         blocks = v[numpy.r_[True, v[1:] != v[:-1]]]
         blocks = blocks[blocks >= 0]
         if len(numpy.unique(blocks)) != len(blocks) or self.seen[blocks].any():
             sys.exit("Barcode lines of a variant are not consecutive in the barcode counts file")
         self.seen[blocks] = True
         self.unmapped_umis += int(depth[(v >= 0) & (c < 0)].sum())
-        keep = (v >= 0) & (c >= 0)
+        if numpy.any((alt < 0) | (alt > depth)):
+            raise ValueError("Barcode counts require 0 <= alt <= depth")
+        keep = (v >= 0) & (c >= 0) & (depth > 0)
         keep[keep] = self.tested[v[keep]]
         v, c, alt, depth = v[keep], c[keep], alt[keep], depth[keep]
         if not len(v):
@@ -125,21 +122,17 @@ class CellValues:
         v, c, alt, depth = v[order], c[order], alt[order], depth[order]
         starts = numpy.flatnonzero(numpy.r_[True, (v[1:] != v[:-1]) | (c[1:] != c[:-1])])
         v, c = v[starts], c[starts]
-        values = numpy.add.reduceat(alt, starts) / numpy.add.reduceat(depth, starts)
+        alt = numpy.add.reduceat(alt, starts)
+        depth = numpy.add.reduceat(depth, starts)
         bounds = numpy.flatnonzero(numpy.r_[True, v[1:] != v[:-1]])
         ends = numpy.r_[bounds[1:], len(v)]
         variants = v[bounds]
         n = ends - bounds
-        high = numpy.add.reduceat((values > 0.5).astype(numpy.int64), bounds)
-        varies = numpy.maximum.reduceat(values, bounds) > numpy.minimum.reduceat(values, bounds)
         self.covered[variants] = n
-        self.alt_cells[variants] = high
-        # Spl-IsoFind checks the groups x > 0.5 and x <= 0.5 only when both are present
-        smaller = numpy.where((high > 0) & (high < n), numpy.minimum(high, n - high), n)
-        ok = (n >= self.params["mincells"]) & varies & \
-            (smaller >= self.params["mincellspergroup"]) & (smaller / n >= self.params["imb"])
-        for i in numpy.flatnonzero(ok).tolist():
-            self.eligible[int(variants[i])] = (c[bounds[i]:ends[i]].astype(numpy.int32), values[bounds[i]:ends[i]])
+        self.alt_cells[variants] = numpy.add.reduceat((alt > depth / 2).astype(numpy.int64), bounds)
+        for i in numpy.flatnonzero(n >= self.min_cells):
+            site = slice(bounds[i], ends[i])
+            self.eligible[int(variants[i])] = (c[site].astype(numpy.int32), alt[site].copy(), depth[site].copy())
 
 
 def read_cell_values(fname, barcode_index, barcode_cell, variant_index, cell_values):
@@ -148,8 +141,13 @@ def read_cell_values(fname, barcode_index, barcode_cell, variant_index, cell_val
     reader = pandas.read_csv(fname, sep="\t", skiprows=1, header=None, names=["v", "b", "a", "d"],
                              dtype={"v": str, "b": str, "a": numpy.int64, "d": numpy.int64}, chunksize=CHUNK_LINES)
     for chunk in reader:
+        if chunk.empty:
+            continue
         b = barcode_index.get_indexer(chunk["b"])
-        lines = (variant_index.get_indexer(chunk["v"]), numpy.where(b >= 0, barcode_cell[b], -1),
+        cells = numpy.full(len(b), -1, dtype=numpy.int64)
+        mapped = b >= 0
+        cells[mapped] = barcode_cell[b[mapped]]
+        lines = (variant_index.get_indexer(chunk["v"]), cells,
                  chunk["a"].to_numpy(), chunk["d"].to_numpy())
         if carry is not None:
             lines = tuple(numpy.concatenate([x, y]) for x, y in zip(carry, lines))
@@ -162,8 +160,11 @@ def read_cell_values(fname, barcode_index, barcode_cell, variant_index, cell_val
         cell_values.add(*carry)
 
 
+# Previous fraction-shuffling implementation, retained for internal comparisons.
 def analytic_moran(task):
     """Moran's I over Spl-IsoFind's kNN weights, its randomisation z-score and one-sided p-value."""
+    from SplIsoFind.spatially_variable import _calculate_weight_matrix_sklearn
+
     v, cells, values, k = task
     w = _calculate_weight_matrix_sklearn(COORDS[cells], k)
     res = esda.Moran(values, w, transformation="b", permutations=0)
@@ -172,12 +173,88 @@ def analytic_moran(task):
 
 def permutation_moran(task):
     """Spl-IsoFind's permutation p-value of one variant, seeded as in a single run over all variants."""
+    import SplIsoFind
+
+    SplIsoFind.spatially_variable.tqdm = lambda iterable, **kwargs: iterable
     v, vid, cells, values, seed, params = task
     x = csc_matrix((values, (numpy.arange(len(cells)), numpy.zeros(len(cells), dtype=numpy.int64))),
                    shape=(len(cells), 1))
     _, pval, _ = SplIsoFind.sv.moransI_sparse(x, LABELS.iloc[cells], pandas.DataFrame({"Transcript ID": [vid]}),
                                               celltypes=["All"], n_jobs=1, seed=seed, **params)
     return v, float(pval["All"].iloc[0])
+
+
+def spatial_graph(cells, k):
+    # Querying the fitted points without X excludes the point itself, even at tied coordinates.
+    locations = COORDS[cells]
+    if not numpy.isfinite(locations).all():
+        raise ValueError("Non-finite coordinates for a covered cell")
+    model = NearestNeighbors(n_neighbors=k, algorithm="kd_tree").fit(locations)
+    distances, neighbors = model.kneighbors()
+    n = len(cells)
+    graph = csr_matrix((numpy.ones(n * k), neighbors.ravel(), numpy.arange(0, n * k + 1, k)),
+                       shape=(n, n))
+    return graph, distances
+
+
+def screen_site(task):
+    v, cells, alt, depth, k = task
+    try:
+        graph, distances = spatial_graph(cells, k)
+        p95 = numpy.percentile(distances, 95)
+        longest = distances.max()
+        fractions = alt / depth
+        if fractions.max() == fractions.min():
+            # No observed spatial variation. Still contributes to the final family.
+            return v, numpy.nan, numpy.nan, 1.0, p95, longest, None
+        if len(cells) <= 3:
+            # The analytic variance needs at least four cells. Go straight to the conditional test.
+            score = moran_scores(fractions[:, None], graph)[0]
+            return v, score, numpy.nan, numpy.nan, p95, longest, None
+        with numpy.errstate(divide="ignore", invalid="ignore"):
+            weights = WSP(graph).to_W(silence_warnings=True)
+            result = esda.Moran(fractions, weights, transformation="b", permutations=0)
+        pvalue = norm.sf(result.z_rand) if numpy.isfinite(result.z_rand) else numpy.nan
+        return v, result.I, result.z_rand, pvalue, p95, longest, None
+    except (ValueError, ArithmeticError) as error:
+        return v, numpy.nan, numpy.nan, numpy.nan, numpy.nan, numpy.nan, str(error)
+
+
+def moran_scores(fractions, graph):
+    """One Moran's I per column, on the same binary graph for observed and simulated maps."""
+    # Subtracting the first value before centering also makes a constant column exactly zero.
+    centered = fractions - fractions[:1]
+    centered -= centered.mean(axis=0)
+    numerator = numpy.einsum("ij,ij->j", centered, graph @ centered)
+    denominator = numpy.einsum("ij,ij->j", centered, centered)
+    scores = numpy.divide(numerator, denominator, out=numpy.zeros_like(numerator), where=denominator > 0)
+    return scores * (graph.shape[0] / graph.nnz)
+
+
+def depth_permutation_pvalue(alt, depth, graph, nperm, rng):
+    """One-sided Monte Carlo test conditional on all covered-cell depths and the total alt count."""
+    observed = moran_scores((alt / depth)[:, None], graph)[0]
+    total_alt = int(alt.sum())
+    # Bound temporary matrix size per worker independently of the permutation budget.
+    batch_size = max(1, min(256, 262144 // len(depth)))
+    extreme = 0
+    for start in range(0, nperm, batch_size):
+        size = min(batch_size, nperm - start)
+        counts = rng.multivariate_hypergeometric(depth, total_alt, size=size)
+        scores = moran_scores((counts / depth).T, graph)
+        # Ties count in the upper tail, including numerical ties on symmetric graphs.
+        extreme += numpy.count_nonzero(scores >= observed - 1e-12)
+    return (1 + extreme) / (1 + nperm)
+
+
+def check_site(task):
+    v, cells, alt, depth, k, nperm, seed = task
+    try:
+        graph, _ = spatial_graph(cells, k)
+        pvalue = depth_permutation_pvalue(alt, depth, graph, nperm, numpy.random.default_rng(seed))
+        return v, pvalue, None
+    except (ValueError, ArithmeticError) as error:
+        return v, numpy.nan, str(error)
 
 
 def fmt(x, form):
@@ -197,22 +274,23 @@ def main():
     parser.add_argument("--fdr", type=float, default=0.05, help="BH-adjusted p-value cut-off [%(default)s]")
     parser.add_argument("--check_perm", type=int, default=1000000,
                         help="permutations checking the variants that pass the analytic test [%(default)s]")
-    parser.add_argument("--k", type=int, help="nearest neighbours in the spatial graph (Spl-IsoFind default)")
-    parser.add_argument("--mincells", type=int, help="minimal number of covering cells (Spl-IsoFind default)")
-    parser.add_argument("--mincellspergroup", type=int,
-                        help="minimal number of cells with alt fraction > 0.5 and <= 0.5 (Spl-IsoFind default)")
-    parser.add_argument("--imb", type=float, help="minimal fraction of the minority group (Spl-IsoFind default)")
+    parser.add_argument("--k", type=int, default=10, help="nearest neighbours per covering cell [%(default)s]")
+    parser.add_argument("--mincells", type=int, default=50, help="minimum covering cells [%(default)s]")
+    # Accept options from older driver invocations without applying fraction-based eligibility.
+    parser.add_argument("--mincellspergroup", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--imb", type=float, help=argparse.SUPPRESS)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("-t", "--threads", type=int, default=16)
     parser.add_argument("-o", "--output", required=True, help="output prefix")
     args = parser.parse_args()
 
-    defaults = inspect.signature(SplIsoFind.sv.moransI_sparse).parameters
-    params = {name: getattr(args, name) if getattr(args, name) is not None else defaults[name].default
-              for name in SPLISOFIND_PARAMS}
+    if min(args.k, args.mincells, args.check_perm, args.threads) < 1 or args.seed < 0 or not 0 < args.fdr <= 1:
+        parser.error("k, mincells, check_perm and threads must be positive, seed >= 0 and 0 < fdr <= 1")
+    if args.mincellspergroup is not None or args.imb is not None:
+        print("--mincellspergroup and --imb are ignored: spatial eligibility now uses coverage", file=sys.stderr)
 
     barcode_to_cell = load_two_columns(args.barcode_to_cell)
-    coords = cell_coordinates(args, barcode_to_cell)
+    coords, barcode_to_cell = spatial_coordinates(args, barcode_to_cell)
     cells = sorted(coords)
     cell_index = {c: i for i, c in enumerate(cells)}
     print("Cells with coordinates: %d" % len(cells), file=sys.stderr)
@@ -225,49 +303,63 @@ def main():
 
     # seeds follow the variant index in the sites file, so restricted runs give the same permutation p-values
     all_ids = load_variant_ids(args.sites)
-    variant_ids = load_variant_ids(args.sites, args.restrict_to)
+    variant_ids = load_variant_ids(args.sites, args.restrict_to) if args.restrict_to else all_ids
     variant_index = pandas.Index(all_ids)
     tested = numpy.zeros(len(all_ids), dtype=bool)
     tested[variant_index.get_indexer(variant_ids)] = True
-    cell_values = CellValues(tested, params)
+    cell_values = CellValues(tested, max(args.mincells, args.k + 1))
     read_cell_values(args.barcode_counts, barcode_index, barcode_cell, variant_index, cell_values)
     print("UMIs in barcodes without a cell: %d" % cell_values.unmapped_umis, file=sys.stderr)
     eligible = sorted(cell_values.eligible)
-    print("Variants: %d, passing Spl-IsoFind's filters: %d" % (len(variant_ids), len(eligible)), file=sys.stderr)
+    print("Variants: %d, coverage-eligible: %d" % (len(variant_ids), len(eligible)), file=sys.stderr)
 
     n = len(all_ids)
     moran_i, z_scores, pvalues, perm_pvalues = (numpy.full(n, numpy.nan) for _ in range(4))
+    qvalues, final_q, edge_p95, edge_max = (numpy.full(n, numpy.nan) for _ in range(4))
+    status = numpy.full(n, "ineligible", dtype=object)
     with Pool(args.threads) as pool:
-        tasks = ((v,) + cell_values.eligible[v] + (params["k"],) for v in eligible)
-        for v, mi, z, p in pool.imap_unordered(analytic_moran, tasks, chunksize=16):
+        tasks = ((v, *cell_values.eligible[v], args.k) for v in eligible)
+        for v, mi, z, p, p95, longest, error in pool.imap_unordered(screen_site, tasks, chunksize=16):
             moran_i[v], z_scores[v], pvalues[v] = mi, z, p
-        qvalues = numpy.full(n, numpy.nan)
-        qvalues[eligible] = benjamini_hochberg(pvalues[eligible])
-        checked = [v for v in eligible if qvalues[v] < args.fdr]
-        print("Passing the analytic test: %d; checking them with %d permutations" % (len(checked), args.check_perm),
-              file=sys.stderr)
-        perm_params = dict(params, nperm=args.check_perm)
-        tasks = ((v, all_ids[v]) + cell_values.eligible[v] + (args.seed + v, perm_params) for v in checked)
-        for v, p in pool.imap_unordered(permutation_moran, tasks):
-            perm_pvalues[v] = p
-    final_p = numpy.where(numpy.isnan(perm_pvalues), pvalues, perm_pvalues)
-    final_q = numpy.full(n, numpy.nan)
-    final_q[eligible] = benjamini_hochberg(final_p[eligible])
+            edge_p95[v], edge_max[v] = p95, longest
+            status[v] = "screened_out" if error is None else "failed"
+            if error is not None:
+                print(f"{all_ids[v]}: spatial screen failed: {error}", file=sys.stderr)
 
+        # Undefined analytic variance on a variable map should not eliminate its permutation test.
+        screen_p = pvalues[eligible]
+        qvalues[eligible] = benjamini_hochberg(numpy.where(numpy.isfinite(screen_p), screen_p, 1.0))
+        checked = [v for v in eligible if status[v] != "failed"
+                   and (qvalues[v] < args.fdr or not numpy.isfinite(pvalues[v]))]
+        print(f"Checking {len(checked)} of {len(eligible)} eligible variants with {args.check_perm} permutations",
+              file=sys.stderr)
+        tasks = ((v, *cell_values.eligible[v], args.k, args.check_perm, args.seed + v) for v in checked)
+        for v, p, error in pool.imap_unordered(check_site, tasks):
+            if error is None:
+                perm_pvalues[v] = p
+                status[v] = "tested"
+            else:
+                status[v] = "failed"
+                print(f"{all_ids[v]}: spatial permutation test failed: {error}", file=sys.stderr)
+
+    # Every eligible site occupies a place in BH, including failed and unpermuted sites.
+    perm_p = perm_pvalues[eligible]
+    final_q[eligible] = benjamini_hochberg(numpy.where(numpy.isfinite(perm_p), perm_p, 1.0))
     passed = 0
     with open(args.output + ".spatial_sites.tsv", "w") as outf:
         outf.write("#variant_id\tcovered_cells\tcells_alt_fraction_gt_0.5\tmoransI\tz_score\tpvalue\tqvalue"
-                   "\tperm_pvalue\tfinal_qvalue\tpass\n")
+                   "\tperm_pvalue\tfinal_qvalue\tpass\tstatus\tedge_length_p95\tedge_length_max\n")
         for vid in variant_ids:
             v = variant_index.get_loc(vid)
-            is_pass = int(not numpy.isnan(perm_pvalues[v]) and final_q[v] < args.fdr)
+            is_pass = int(status[v] == "tested" and final_q[v] < args.fdr)
             passed += is_pass
-            outf.write("%s\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n" % (
+            outf.write("%s\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n" % (
                 vid, cell_values.covered[v], cell_values.alt_cells[v], fmt(moran_i[v], "%.4f"),
-                fmt(z_scores[v], "%.3f"), fmt(pvalues[v], "%.3g"), fmt(qvalues[v], "%.3g"),
-                fmt(perm_pvalues[v], "%.3g"), fmt(final_q[v], "%.3g"), is_pass))
-    print("Variants: %d, tested: %d, passing FDR %g analytically: %d, after the permutation check: %d" %
-          (len(variant_ids), len(eligible), args.fdr, len(checked), passed))
+                fmt(z_scores[v], "%.3f"), fmt(pvalues[v], "%.17g"), fmt(qvalues[v], "%.17g"),
+                fmt(perm_pvalues[v], "%.17g"), fmt(final_q[v], "%.17g"), is_pass, status[v],
+                fmt(edge_p95[v], "%.6g"), fmt(edge_max[v], "%.6g")))
+    print(f"Eligible: {len(eligible)}, tested: {sum(status == 'tested')}, failed: {sum(status == 'failed')}, "
+          f"passing final FDR {args.fdr}: {passed}", file=sys.stderr)
 
 
 if __name__ == "__main__":

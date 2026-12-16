@@ -39,7 +39,8 @@ def open_text(fname):
 def load_variant_ids(sites, restrict_to=None):
     """Variant ids of a sites.tsv in file order, without repeats; with restrict_to only those also in that sites.tsv."""
     def read_ids(fname):
-        return [line.rstrip("\n").split("\t")[2] for line in open(fname) if not line.startswith("#")]
+        with open(fname) as source:
+            return [line.rstrip("\n").split("\t")[2] for line in source if not line.startswith("#")]
     variant_ids = list(dict.fromkeys(read_ids(sites)))
     if restrict_to:
         keep = set(read_ids(restrict_to))

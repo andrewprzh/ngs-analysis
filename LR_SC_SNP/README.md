@@ -171,24 +171,27 @@ call_variants.py --read_info SAMPLE.read_info.tsv.gz --umi_groups SAMPLE.UMI_fil
   - Outputs: `PREFIX.region_tests.tsv`, `PREFIX.region_sites.tsv` (best region, significant regions) and
     `PREFIX.region_type_sites.tsv` (the same, written as `type:region`).
 - **`spatial_filter.py`:** `--sites --barcode_counts --barcode_to_cell map.tsv (--cell_coords | --barcode_coords) -o PREFIX`.
-  - Barcodes are summed per cell, and every covering cell gets alt / depth.
-  - **Which variants are tested:** those passing Spl-IsoFind's filters. A variant needs at least `--mincells` (50)
-    covering cells and values that vary. When cells lie on both sides of 0.5, each side needs at least
-    `--mincellspergroup` (20) cells and a share of at least `--imb` (0.05).
-  - **Analytic test:** Moran's I over Spl-IsoFind's kNN graph (`--k` 10), computed by esda, with a one-sided
-    analytic p-value: the z-score under randomisation, so there is no permutation floor. BH runs over the tested
-    variants.
-  - **Permutation check:** variants with analytic q < `--fdr` are rerun with Spl-IsoFind's `moransI_sparse` and
-    `--check_perm` (1M) permutations. Those p-values replace the analytic ones, BH is recomputed, and `pass` means
-    checked and final q < `--fdr`.
-  - **Why (2026-11-02):** Spl-IsoFind's 100K permutations floor p at 1e-5. BY over 2–15K tests then needs dozens of
-    variants at that floor before any passes, so nothing passed on Stereo-seq. Analytic p-values are too optimistic in
-    the tail for our skewed values: on S1_AE_PB, 15 passed analytically and 2 after the check. The Moran's I values
-    are identical to Spl-IsoFind's.
-  - **Memory and speed:** the barcode counts are streamed one variant at a time (each variant's lines must be
-    consecutive), and only testable variants are kept. S1_AE_PB takes 2 min and 2 GB; the old version needed more
-    than 340 GB on S1_AE_ONT.
-  - Output: `PREFIX.spatial_sites.tsv` with Moran's I, z, analytic p and q, permutation p, final q and pass.
+  - The [GL261 D1 spatial workflow](workflows/gl261_d1/README.md) runs a resumable 9,999-draw test with early stopping and a full-family BH check.
+  - Supply on-tissue coordinates. With cell coordinates, only barcodes mapped to those cells contribute. With
+    barcode coordinates, only listed, mapped barcodes contribute. Counts are summed per cell before testing.
+  - The testing family comprises all input variants (or the `--restrict_to` overlap) with callable depth in at
+    least `--mincells` cells (default 50) and enough cells for `--k` distinct neighbours (default 10).
+    There is no minimum number of high-alt cells. Uniform observed fractions still count in the family.
+  - The fast screen uses one-sided analytic Moran's I on the covering cells' directed binary kNN graph.
+    Analytic BH q below `--fdr` selects sites for the permutation test. Variable maps with undefined analytic
+    variance go directly to that test. Uniform maps are screened out. The screen can miss focal signal.
+  - Under the constant-fraction null, every callable UMI is equally likely to carry the variant. Each of the
+    `--check_perm` draws (default one million) reallocates the observed total alternate UMIs without replacement
+    among fixed per-cell depths. The tissue mask and graph stay fixed. Moran's I is recomputed for each draw
+    (a uniform simulated map scores zero). The one-sided permutation p is (1 + draws at least as clustered as
+    observed) / (1 + draws). Cell-type composition and extra variation between cells require separate assessment.
+  - The final Benjamini–Hochberg correction uses permutation p for tested sites and 1 for every other eligible site.
+    Only a tested site with `final_qvalue < --fdr` passes. The analytic `pvalue` and `qvalue` are screen diagnostics.
+  - `PREFIX.spatial_sites.tsv` retains one row per input variant within the restriction. `status` is `tested`,
+    `screened_out`, `ineligible` or `failed`. Only tested rows have a `perm_pvalue`. Ineligible sites have
+    `NA` final q. Screened-out and failed sites have final q of 1. Failures are identified in the log.
+    `edge_length_p95` and `edge_length_max` describe the graph distances in the supplied coordinate units,
+    for auditing long links between covered locations. No distance cutoff is applied.
 - **`make_bin_cells.py`:** groups grid barcodes into square bins as pseudo-cells, e.g. Visium HD 2 µm into 8 µm when
   there is no segmentation.
 - **`make_cell_tables.py`:** the filter tables (`barcode2spot`, `barcode_types`, `barcode_to_cell`, `cell_coords`) for
