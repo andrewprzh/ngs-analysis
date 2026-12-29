@@ -1,0 +1,22 @@
+{
+  "seed": 1,
+  "side": 1680,
+  "cell_width": 5,
+  "cell_height": 10,
+  "tumor_fraction": 0.20,
+  "mixtures": {},
+  "min_types": 15,
+  "common_types": 17,
+  "common_min_molecules": 20,
+  "control_floor_per_million": 40,
+  "sites_per_group": 1000,
+  "templates": 50000000,
+  "reads": 100000000,
+  "part_size": 250000,
+  "workers": 16,
+  "reference": "/abga/work/andreyp/data/reference/mouse",
+  "experiment": "/abga/work/andreyp/mouse_brain_tumor",
+  "coordinates": "/abga/work/andreyp/simulation/data/rna_variants/ref/visium_hd.slide1.barcode_coords.tsv",
+  "nanosim": "/abga/work/andreyp/simulation/lrgasp-simulation/src/NanoSim/src",
+  "model": "/abga/work/andreyp/simulation/models/Stereo/StereoSeq.NanoSim.Model/StereoSeq_S2_PC1-CID_L_Exome_LW"
+}

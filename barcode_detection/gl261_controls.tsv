@@ -1,0 +1,15 @@
+gene	change	site	vaf	choice
+Imp3	D81N	chr9:56845031:G:A	0.5	unique
+Trp53	R153P	chr11:69479281:G:C	1.0	unique
+Kras	G12C	chr6:145192498:C:A	0.5	D1_stock
+Aldh5a1	V444F	chr13:25096267:C:A	1.0	unique
+Tmem2	K1042N	chr19:21812922:G:C	0.5	tie
+Myo5c	L822M	chr9:75182826:C:A	1.0	unique
+Rtn2	L405F	chr7:19027826:G:T	0.5	D1_support
+Chrm5	R503W	chr2:112309608:T:A	1.0	unique
+Lrrn4cl	V200L	chr19:8829621:G:C	0.5	tie
+Styk1	L429I	chr6:131277355:G:T	1.0	unique
+Ntrk1	H470Q	chr3:87689558:G:T	0.5	D1_support
+Myh14	G135V	chr7:44310478:C:A	1.0	unique
+Pcdh18	Q1012R	chr3:49699426:T:C	0.5	unique
+Ttbk1	C450R	chr17:46781224:A:G	1.0	unique
